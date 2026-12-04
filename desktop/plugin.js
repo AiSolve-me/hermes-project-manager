@@ -37,7 +37,10 @@ const pmStore = () => globalThis.window?.localStorage ?? globalThis.localStorage
 function readUiState(key, fallback) {
   try {
     const raw = pmStore()?.getItem(PM_STATE_PREFIX + key)
-    return raw === null || raw === undefined ? fallback : JSON.parse(raw)
+    if (raw === null || raw === undefined) return fallback
+    const parsed = JSON.parse(raw)
+    // A tampered/foreign value must not leak into aria-expanded etc.
+    return typeof fallback === 'boolean' && typeof parsed !== 'boolean' ? fallback : parsed
   } catch {
     return fallback
   }
