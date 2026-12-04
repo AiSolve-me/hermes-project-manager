@@ -28,7 +28,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 
 const HERE = new URL('.', import.meta.url).pathname
-const NM = '/usr/local/lib/hermes-agent/node_modules'
+const NM = process.env.HERMES_NODE_MODULES || '/usr/local/lib/hermes-agent/node_modules'
 const DESKTOP_SRC = '/usr/local/lib/hermes-agent/apps/desktop/src'
 const LOADER_TS = join(DESKTOP_SRC, 'contrib/runtime-loader.ts')
 const RUNTIME_TS = join(DESKTOP_SRC, 'sdk/runtime.ts')

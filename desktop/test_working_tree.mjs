@@ -24,7 +24,7 @@ const HERE = new URL('.', import.meta.url).pathname
 const PLUGIN_JS = join(HERE, 'plugin.js')
 
 // ── react singleton + jsdom, installed BEFORE react-dom loads ───────────────
-const NM = '/usr/local/lib/hermes-agent/node_modules'
+const NM = process.env.HERMES_NODE_MODULES || '/usr/local/lib/hermes-agent/node_modules'
 const { createRequire } = await import('node:module')
 const require = createRequire(join(NM, 'noop.js'))
 const { JSDOM } = require('jsdom')
@@ -320,6 +320,8 @@ let root = null
 // Render what register() contributed and select the project, so the panel
 // under test is mounted through the shipped page — not imported by hand.
 async function mount() {
+  // Remembered disclosure/folder state must not leak between scenarios.
+  window.localStorage.clear()
   if (root) {
     await act(async () => root.unmount())
     container.remove()

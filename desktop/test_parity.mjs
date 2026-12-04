@@ -38,7 +38,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const HERE = new URL('.', import.meta.url).pathname
-const NM = '/usr/local/lib/hermes-agent/node_modules'
+const NM = process.env.HERMES_NODE_MODULES || '/usr/local/lib/hermes-agent/node_modules'
 const PLUGIN_JS = process.env.PM_PLUGIN_JS || process.argv[2] || join(HERE, 'plugin.js')
 
 // ── react singleton + jsdom, installed BEFORE react-dom loads ───────────────
@@ -579,7 +579,9 @@ const openDisclosure = async label => {
   return section
 }
 
-async function mount() {
+async function mount({ keepUiState = false } = {}) {
+  // Each scenario starts from a fresh UI state unless it tests persistence.
+  if (!keepUiState) window.localStorage.clear()
   if (root) {
     await act(async () => root.unmount())
     container.remove()
@@ -1265,11 +1267,29 @@ await scenario('L: the Chat button opens a session in the project folder', async
   assert.equal(creates.length, 1, `expected one session.create, got ${JSON.stringify(G.hostCalls)}`)
   assert.deepEqual(
     creates[0].params,
-    { cwd: '/repos/alpha', cwd_explicit: true, title: 'alpha' },
-    'the session was not created in the project folder'
+    { cwd: '/repos/alpha', cwd_explicit: true },
+    'the session was not created in the project folder (and must not be titled after the project)'
   )
   assert.equal(opens.length, 1, `expected one openSession, got ${JSON.stringify(G.hostCalls)}`)
   assert.equal(opens[0].id, 'stored-test', 'the created session was not the one opened')
+})
+
+await scenario('M: the Folders panel stays open across a remount', async () => {
+  await mount()
+  await click(byText('Folders…'))
+  assert.ok(container.querySelector('[aria-label="Watched folders"]'), 'Folders did not open')
+  await mount({ keepUiState: true })
+  assert.ok(container.querySelector('[aria-label="Watched folders"]'), 'Folders did not stay open after remount')
+  await click(byText('Folders…'))
+  await mount({ keepUiState: true })
+  assert.equal(container.querySelector('[aria-label="Watched folders"]'), null, 'Folders did not stay closed after remount')
+})
+
+await scenario('M: card actions wrap instead of overflowing', async () => {
+  await mount()
+  const actions = cardOf('alpha').querySelector('.pm-actions')
+  assert.ok(actions, 'card actions are not in the wrapping .pm-actions row')
+  assert.ok(document.getElementById('pm-desktop-style')?.textContent.includes('.pm-actions{display:flex;flex-wrap:wrap'), 'wrap style not injected')
 })
 
 await scenario('L: a refused session create lands on the card that asked for it', async () => {
