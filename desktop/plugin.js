@@ -29,6 +29,69 @@ import {
   useQueryClient
 } from '@hermes/plugin-sdk'
 
+// ── UI state that survives navigation (localStorage, best-effort) ─────────
+const PM_STATE_PREFIX = 'pm:ui:'
+// The renderer's window storage; globalThis.localStorage is not it under Node.
+const pmStore = () => globalThis.window?.localStorage ?? globalThis.localStorage
+
+function readUiState(key, fallback) {
+  try {
+    const raw = pmStore()?.getItem(PM_STATE_PREFIX + key)
+    if (raw === null || raw === undefined) return fallback
+    const parsed = JSON.parse(raw)
+    // A tampered/foreign value must not leak into aria-expanded etc.
+    return typeof fallback === 'boolean' && typeof parsed !== 'boolean' ? fallback : parsed
+  } catch {
+    return fallback
+  }
+}
+
+function usePersistentState(key, fallback) {
+  const [value, setValue] = useState(() => readUiState(key, fallback))
+  useEffect(() => {
+    try {
+      pmStore()?.setItem(PM_STATE_PREFIX + key, JSON.stringify(value))
+    } catch {}
+  }, [key, value])
+  return [value, setValue]
+}
+
+// Layout the host's utility classes cannot express (wrapping card rows,
+// container-based breakpoints). Injected once; uses the host theme vars.
+const PM_STYLE_ID = 'pm-desktop-style'
+const PM_CSS = `
+.pm-card{border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:color-mix(in srgb,var(--ui-bg-secondary,transparent) 60%,transparent);transition:border-color .15s,box-shadow .15s}
+.pm-card:hover{border-color:var(--ui-stroke-primary,var(--ui-stroke-secondary))}
+.pm-card[data-selected="true"]{border-color:var(--ui-stroke-focus);box-shadow:0 0 0 1px var(--ui-stroke-focus)}
+.pm-card-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:10px 12px;cursor:pointer;border-radius:10px}
+.pm-card-main{flex:1 1 260px;min-width:0;display:flex;flex-direction:column;gap:4px}
+.pm-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
+.pm-name{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.pm-dot{width:8px;height:8px;border-radius:999px;flex:0 0 auto;background:var(--ui-green,#3fb950)}
+.pm-dot[data-state="dirty"]{background:var(--ui-orange,#d29922)}
+.pm-dot[data-state="behind"]{background:var(--ui-danger,#f85149)}
+.pm-dot[data-state="ahead"]{background:var(--ui-accent,#58a6ff)}
+.pm-chip{display:inline-flex;align-items:center;gap:4px;max-width:220px;font-size:11px;padding:1px 8px;border-radius:999px;border:1px solid var(--ui-stroke-secondary);color:var(--ui-text-secondary,inherit)}
+.pm-chip>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pm-meta{font-size:12px;color:var(--ui-text-secondary,inherit);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.pm-actions{display:flex;flex-wrap:wrap;gap:4px;margin-left:auto}
+.pm-btn{display:inline-flex;align-items:center;gap:4px;font-size:12px;padding:3px 10px;border-radius:999px;border:1px solid var(--ui-stroke-secondary);background:transparent;color:inherit;cursor:pointer;white-space:nowrap}
+.pm-btn:hover:not(:disabled){background:color-mix(in srgb,currentColor 8%,transparent)}
+.pm-btn:disabled{opacity:.45;cursor:not-allowed}
+.pm-btn[data-primary="true"]{border-color:var(--ui-stroke-focus)}
+.pm-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.pm-toolbar>.pm-search{flex:1 1 220px;min-width:0}
+`
+
+function ensurePmStyle() {
+  const doc = globalThis.document
+  if (!doc || doc.getElementById(PM_STYLE_ID)) return
+  const style = doc.createElement('style')
+  style.id = PM_STYLE_ID
+  style.textContent = PM_CSS
+  doc.head.appendChild(style)
+}
+
 // ── [1] DATA LAYER (from api.js) ───────────────────────────────────────────
 // Data layer for the Desktop Projects surface. Every call rides ctx.rest,
 // which is namespace-bound to /api/plugins/project-manager — the same
@@ -436,7 +499,7 @@ function DiffOverlay({ diff, onClose }) {
 /** The web's ProjectCard folds its extra blocks behind a header row. One
  *  disclosure shape for all three so they behave identically. */
 function Disclosure({ label, count, children, defaultOpen = false }) {
-  const [open, setOpen] = useState(defaultOpen)
+  const [open, setOpen] = usePersistentState('disclosure:' + label, defaultOpen)
 
   return createElement(
     'section',
@@ -1687,17 +1750,13 @@ function ProjectCard({
   // Per-card actions, matching the web dashboard's rules: Pull is refused by
   // the backend on a dirty tree, and Commit only makes sense when there is
   // something to commit.
-  const action = (label, title, disabled, onClick) =>
+  const action = (label, title, disabled, onClick, icon, primary) =>
     createElement(
       'button',
       {
         type: 'button',
-        className: cn(
-          'shrink-0 rounded border px-2 py-0.5 text-xs transition-colors',
-          disabled
-            ? 'cursor-not-allowed border-[var(--ui-stroke-secondary)] text-muted-foreground/50'
-            : 'border-[var(--ui-stroke-secondary)] hover:bg-accent/10'
-        ),
+        className: 'pm-btn',
+        'data-primary': primary ? 'true' : undefined,
         title,
         disabled: disabled || isBusy,
         'aria-label': `${label} ${project.name}`,
@@ -1708,16 +1767,17 @@ function ProjectCard({
           onClick()
         }
       },
+      icon ? createElement(Codicon, { name: icon, size: '0.9em' }) : null,
       label
     )
+
+  // One status colour for the row: behind > dirty > ahead > clean.
+  const state = project.behind > 0 ? 'behind' : project.is_dirty ? 'dirty' : project.ahead > 0 ? 'ahead' : 'clean'
 
   const head = createElement(
     'div',
     {
-      className: cn(
-        'flex w-full items-center gap-3 rounded-[6px] px-3 py-2 text-left transition-colors',
-        selected ? 'bg-accent/5' : 'hover:bg-accent/5'
-      ),
+      className: cn('pm-card-head', selected ? 'bg-accent/5' : 'hover:bg-accent/5'),
       role: 'button',
       tabIndex: 0,
       'aria-expanded': !!selected,
@@ -1732,90 +1792,81 @@ function ProjectCard({
     },
     createElement(
       'div',
-      { className: 'flex min-w-0 w-40 shrink-0 items-center gap-1.5' },
+      { className: 'pm-card-main' },
       createElement(
-        'span',
-        {
-          className: cn(
-            'truncate text-sm font-medium',
-            // The web card turns the project NAME into the link to its
-            // repository. Same here — the remote decides whether the name is
-            // a link or plain text.
-            project.remote_url ? 'cursor-pointer text-accent hover:underline' : 'text-foreground'
-          ),
-          title: project.remote_url ? 'Open the Git repository' : 'No remote URL',
-          'data-remote-link': project.name,
-          onClick: event => {
-            event.stopPropagation()
-            onOpenRemote?.(project)
-          }
-        },
-        project.name
+        'div',
+        { className: 'pm-row' },
+        createElement('span', { className: 'pm-dot', 'data-state': state, title: state, 'aria-hidden': 'true' }),
+        createElement(
+          'span',
+          {
+            className: cn(
+              'pm-name',
+              // The web card turns the project NAME into the link to its
+              // repository. Same here — the remote decides whether the name is
+              // a link or plain text.
+              project.remote_url ? 'cursor-pointer text-accent hover:underline' : 'text-foreground'
+            ),
+            title: project.remote_url ? 'Open the Git repository' : 'No remote URL',
+            'data-remote-link': project.name,
+            onClick: event => {
+              event.stopPropagation()
+              onOpenRemote?.(project)
+            }
+          },
+          project.name
+        ),
+        createElement(
+          'span',
+          {
+            className: cn('pm-chip', project.remote_url ? 'cursor-pointer hover:underline' : ''),
+            title: project.remote_url ? `Open ${branch} on the remote` : branch,
+            'data-branch-link': project.name,
+            onClick: event => {
+              event.stopPropagation()
+              onOpenBranch?.(project)
+            }
+          },
+          createElement(Codicon, { name: 'source-control', size: '0.85em' }),
+          createElement('span', null, branch)
+        ),
+        project.branch_count > 0
+          ? createElement(Badge, { variant: 'muted', size: 'xs', title: 'local branches' }, `${project.branch_count} br`)
+          : null,
+        project.is_dirty ? createElement(Badge, { variant: 'warn', size: 'xs' }, 'dirty') : null,
+        project.ahead > 0 ? createElement(Badge, { variant: 'success', size: 'xs' }, `↑${project.ahead}`) : null,
+        project.behind > 0 ? createElement(Badge, { variant: 'destructive', size: 'xs' }, `↓${project.behind}`) : null,
+        !project.is_dirty && !project.ahead && !project.behind
+          ? createElement(Badge, { variant: 'outline', size: 'xs' }, 'clean')
+          : null,
+        project.remote_url
+          ? null
+          : createElement(Badge, { variant: 'muted', size: 'xs' }, 'no remote')
       ),
-      project.branch_count > 0
-        ? createElement(Badge, { variant: 'muted', size: 'xs', title: 'local branches' }, `${project.branch_count} br`)
-        : null
-    ),
-
-    createElement(
-      'div',
-      { className: 'flex min-w-0 w-32 shrink-0 items-center gap-1 text-xs text-muted-foreground' },
-      createElement(Codicon, { name: 'source-control', size: '0.85em' }),
       createElement(
-        'span',
-        {
-          className: cn('truncate', project.remote_url ? 'cursor-pointer hover:underline' : ''),
-          title: project.remote_url ? `Open ${branch} on the remote` : branch,
-          'data-branch-link': project.name,
-          onClick: event => {
-            event.stopPropagation()
-            onOpenBranch?.(project)
-          }
-        },
-        branch
+        'div',
+        { className: 'pm-row' },
+        project.last_commit_message
+          ? createElement('span', { className: 'pm-meta', title: project.last_commit_message }, project.last_commit_message)
+          : null,
+        age ? createElement('span', { className: 'pm-meta', style: { flex: '0 0 auto' } }, `· ${age}`) : null,
+        project.remote_url
+          ? createElement('span', { className: 'pm-meta', style: { flex: '0 0 auto', opacity: 0.7 }, title: project.remote_url }, shortRemote(project.remote_url))
+          : null
       )
     ),
-
     createElement(
       'div',
-      { className: 'flex shrink-0 items-center gap-1' },
-      project.is_dirty ? createElement(Badge, { variant: 'warn', size: 'xs' }, 'dirty') : null,
-      project.ahead > 0 ? createElement(Badge, { variant: 'success', size: 'xs' }, `↑${project.ahead}`) : null,
-      project.behind > 0 ? createElement(Badge, { variant: 'destructive', size: 'xs' }, `↓${project.behind}`) : null,
-      !project.is_dirty && !project.ahead && !project.behind
-        ? createElement(Badge, { variant: 'outline', size: 'xs' }, 'clean')
-        : null,
-      project.remote_url
-        ? createElement('span', { className: 'truncate text-xs text-muted-foreground', title: project.remote_url }, shortRemote(project.remote_url))
-        : createElement(Badge, { variant: 'muted', size: 'xs' }, 'no remote')
-    ),
-
-    createElement(
-      'div',
-      { className: 'min-w-0 flex-1' },
-      project.last_commit_message
-        ? createElement(
-            'div',
-            { className: 'truncate text-xs text-muted-foreground', title: project.last_commit_message },
-            project.last_commit_message
-          )
-        : null
-    ),
-
-    age ? createElement('div', { className: 'shrink-0 text-xs text-muted-foreground/70' }, age) : null,
-
-    createElement(
-      'div',
-      { className: 'flex shrink-0 items-center gap-1' },
-      action('Pull', 'Fast-forward from the upstream branch', !!project.is_dirty, () => onCardAction('pull', project.name)),
-      action('Fetch', 'Fetch from the remote without touching the working tree', false, () => onCardAction('fetch', project.name)),
+      { className: 'pm-actions' },
+      action('Pull', 'Fast-forward from the upstream branch', !!project.is_dirty, () => onCardAction('pull', project.name), 'arrow-down'),
+      action('Fetch', 'Fetch from the remote without touching the working tree', false, () => onCardAction('fetch', project.name), 'sync'),
       // Same rule as the web card: a Push button with nothing to push is just
       // a way to get a rejection, so it only exists when ahead > 0.
       project.ahead > 0
-        ? action('Push', `Push ${project.ahead} commit${project.ahead === 1 ? '' : 's'} to the remote branch`, false, () => onCardAction('push', project.name))
+        ? action('Push', `Push ${project.ahead} commit${project.ahead === 1 ? '' : 's'} to the remote branch`, false, () => onCardAction('push', project.name), 'arrow-up')
         : null,
       project.is_dirty
-        ? action('Commit', 'Commit the staged changes', false, () => onCardAction('commit', project.name))
+        ? action('Commit', 'Commit the staged changes', false, () => onCardAction('commit', project.name), 'check')
         : null,
       // A fresh session in the project's own folder. The web dashboard's
       // "open in workspace" is the same idea; the desktop can do it
@@ -1826,7 +1877,9 @@ function ProjectCard({
           ? `Open a new session in ${project.path}`
           : 'This project has no known folder on the server',
         !canOpenSession,
-        () => onCardAction('session', project.name)
+        () => onCardAction('session', project.name),
+        'comment-discussion',
+        true
       )
     )
   )
@@ -1834,10 +1887,8 @@ function ProjectCard({
   return createElement(
     'div',
     {
-      className: cn(
-        'w-full rounded-[6px] border',
-        selected ? 'border-[var(--ui-stroke-focus)]' : 'border-[var(--ui-stroke-secondary)]'
-      ),
+      className: 'pm-card w-full',
+      'data-selected': selected ? 'true' : 'false',
       'data-card': project.name
     },
     head,
@@ -1909,6 +1960,7 @@ const loadWorkingTreePanel = () =>
   })
 
 function ProjectsPage() {
+  useEffect(ensurePmStyle, [])
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
   const [selected, setSelected] = useState(null)
@@ -1928,7 +1980,7 @@ function ProjectsPage() {
   const [commitFor, setCommitFor] = useState(null)
   const [commitMessage, setCommitMessage] = useState('')
   // Watch folders + the bulk pull.
-  const [watchOpen, setWatchOpen] = useState(false)
+  const [watchOpen, setWatchOpen] = usePersistentState('watchOpen', false)
   const [pullingAll, setPullingAll] = useState(false)
   const [notice, setNotice] = useState(null)
 
@@ -2002,8 +2054,9 @@ function ProjectsPage() {
         cwd: project.path,
         // Without this flag the gateway may fall back to the profile's own
         // workspace folder instead of the folder the client named.
-        cwd_explicit: true,
-        title: project.name
+        cwd_explicit: true
+        // No title: a project-named title made every new chat look like the
+        // previous one; the gateway titles it from the first message.
       })
       const storedId = created?.stored_session_id ?? created?.session_id ?? created?.id
       if (!storedId) {
@@ -2145,10 +2198,10 @@ function ProjectsPage() {
     { className: 'flex h-full flex-col gap-3 p-4' },
     createElement(
       'div',
-      { className: 'flex items-center gap-2' },
+      { className: 'pm-toolbar' },
       createElement(
         'div',
-        { className: 'relative flex-1' },
+        { className: 'pm-search relative' },
         createElement(Codicon, {
           name: 'search',
           size: '0.9em',
