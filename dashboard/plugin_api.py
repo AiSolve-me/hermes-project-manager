@@ -77,7 +77,16 @@ from db import (
     reorder_watch_paths,
     rename_watch_path,
     list_latest_scans_paginated,
+    init_db,
 )
+
+# The embedded dashboard never runs project_manager_server.create_app(), which
+# used to be the only place the schema was created. Without this, the first
+# list_projects() on a fresh install fails with "no such table: project_scans".
+try:
+    init_db()
+except Exception:  # never keep the whole dashboard from loading
+    log.exception("project-manager: schema init failed")
 
 # ---------------------------------------------------------------------------
 # Router
