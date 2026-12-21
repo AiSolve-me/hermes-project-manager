@@ -11,6 +11,9 @@ Covers:
   nothing written, unknown project -> 404;
 - GET /projects?label= filtering before pagination (correct
   total / total_filtered / page_count) and every item carrying labels;
+- GET /projects?q=...&label=... composing both filters;
+- a label write evicting the cached /projects payload, and one page of
+  projects costing a single bulk get_labels_for_paths call (not N+1);
 - GET /projects/{name} carrying labels.
 
 Each test gets a throwaway SQLite database (the module-level
@@ -334,6 +337,109 @@ def test_project_list_label_filter_with_no_matches(tmp_path, client):
     assert body["total"] == 0
     assert body["total_filtered"] == 0
     assert body["page_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# GET /projects?q=...&label=... — the two filters compose
+# ---------------------------------------------------------------------------
+
+
+def test_project_list_q_and_label_filter_combine(tmp_path, client):
+    _add_project("alpha-demo", tmp_path, ["demo"])
+    _add_project("beta-demo", tmp_path, ["demo"])
+    _add_project("alpha-plain", tmp_path, ["kész"])
+
+    # Both predicates must narrow: intersection, not union.
+    body = client.get(
+        "/projects", params={"q": "alpha", "label": "demo"}
+    ).json()
+    assert [item["name"] for item in body["projects"]] == ["alpha-demo"]
+    assert body["total"] == 1
+    assert body["total_filtered"] == 1
+    assert body["page_count"] == 1
+    assert body["projects"][0]["labels"] == ["demo"]
+
+    # Neither filter alone widens it back to three.
+    assert len(client.get("/projects", params={"q": "alpha"}).json()["projects"]) == 2
+    assert len(client.get("/projects", params={"label": "demo"}).json()["projects"]) == 2
+
+    # The endpoint treats both values case-insensitively.
+    mixed = client.get(
+        "/projects", params={"q": "ALPHA", "label": "DEMO"}
+    ).json()
+    assert [item["name"] for item in mixed["projects"]] == ["alpha-demo"]
+
+    # An unsatisfiable combination is empty, not the unfiltered page.
+    empty = client.get(
+        "/projects", params={"q": "alpha", "label": "nem-letezik"}
+    ).json()
+    assert empty["projects"] == []
+    assert empty["total"] == 0
+    assert empty["total_filtered"] == 0
+    assert empty["page_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Cache invalidation: a label write must evict the cached /projects payload
+# ---------------------------------------------------------------------------
+
+
+def test_label_write_invalidates_cached_project_list(tmp_path, client):
+    _add_project("proj-a", tmp_path, ["demo"])
+    _add_project("proj-b", tmp_path, ["kész"])
+
+    first = client.get("/projects").json()
+    assert [item["labels"] for item in first["projects"]] == [["demo"], ["kész"]]
+    # the first GET is what fills the 60s cache, so the second read must
+    # hit it unless the PUT above evicted it
+    assert any(key.startswith("project_manager:projects") for key in plugin_api.cache.keys())
+
+    resp = client.put(
+        "/projects/proj-a/labels",
+        json={"label_ids": [_label_id("kész")]},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"labels": ["kész"]}
+
+    second = client.get("/projects").json()
+    labels = {item["name"]: item["labels"] for item in second["projects"]}
+    assert labels["proj-a"] == ["kész"]
+    assert labels["proj-b"] == ["kész"]
+    assert "demo" not in labels["proj-a"]
+
+    # and the filtered set actually changed, not just the cached payload
+    filtered = client.get("/projects", params={"label": "demo"}).json()
+    assert filtered["projects"] == []
+    assert filtered["total"] == 0
+
+
+# ---------------------------------------------------------------------------
+# GET /projects/{name}
+# ---------------------------------------------------------------------------
+
+
+def test_project_list_does_one_bulk_label_lookup(tmp_path, client, monkeypatch):
+    """A page of N projects costs one get_labels_for_paths call, not N."""
+    for index in range(5):
+        _add_project(f"proj-{index}", tmp_path, ["demo"])
+
+    calls = []
+    original = plugin_api.get_labels_for_paths
+
+    def counting(paths):
+        calls.append(list(paths))
+        return original(paths)
+
+    # the fixture rebinds db callables onto plugin_api, so patching this
+    # module attribute wraps the very function the router calls
+    monkeypatch.setattr(plugin_api, "get_labels_for_paths", counting)
+
+    body = client.get("/projects", params={"page_size": 27}).json()
+
+    assert len(body["projects"]) == 5
+    assert all("demo" in item["labels"] for item in body["projects"])
+    assert len(calls) == 1, calls
+    assert len(calls[0]) == 5, calls[0]
 
 
 # ---------------------------------------------------------------------------
