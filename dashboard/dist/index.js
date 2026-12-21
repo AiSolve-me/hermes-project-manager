@@ -752,25 +752,15 @@
     function openLabelsEditor(e) {
       if (e && e.stopPropagation) e.stopPropagation();
       if (labelsEditor.open) return;
+      // Always re-resolve the shared catalogue: a per-card copy goes stale after rename/delete.
       setLabelsEditor(Object.assign({}, labelsEditor, {
         open: true,
         saving: false,
         error: null,
-        catalogue: labelsEditor.catalogue,
-        selectedIds: labelsEditor.selectedIds,
-        loadingCatalogue: !labelsEditor.catalogue
+        catalogue: null,
+        selectedIds: [],
+        loadingCatalogue: true
       }));
-      if (labelsEditor.catalogue) {
-        setLabelsEditor(function(prev) {
-          return Object.assign({}, prev, {
-            loadingCatalogue: false,
-            selectedIds: prev.catalogue
-              .filter(function(label) { return projectLabels.indexOf(label.name) !== -1; })
-              .map(function(label) { return label.id; })
-          });
-        });
-        return;
-      }
       getLabelCatalog().then(function(catalogue) {
         setLabelsEditor(function(prev) {
           return Object.assign({}, prev, {
