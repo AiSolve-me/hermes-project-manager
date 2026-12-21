@@ -70,6 +70,49 @@ class ProjectItem(BaseModel):
         default_factory=list,
         description="Published host ports from docker ps for this project's stack.",
     )
+    labels: List[str] = Field(
+        default_factory=list, description="Labels attached to this project"
+    )
+
+
+class LabelItem(BaseModel):
+    """Single label from the project label catalogue."""
+
+    id: int = Field(..., description="Label id")
+    name: str = Field(..., description="Label name")
+    sort_order: int = Field(..., description="Display order within the catalogue")
+
+
+class LabelListResponse(BaseModel):
+    """Response payload for listing label catalogue entries."""
+
+    labels: List[LabelItem] = Field(default_factory=list)
+
+
+class LabelCreateRequest(BaseModel):
+    """Request payload for creating a label."""
+
+    name: str = Field(..., description="Label name")
+
+
+class LabelRenameRequest(BaseModel):
+    """Request payload for renaming a label."""
+
+    name: str = Field(..., description="New label name")
+
+
+class ProjectLabelsRequest(BaseModel):
+    """Request payload for replacing a project's label set."""
+
+    label_ids: List[int] = Field(
+        ..., description="Ids of the labels to attach to the project (replaces the current set)"
+    )
+
+
+class ProjectLabelsResponse(BaseModel):
+    """Response payload for a project's resulting labels."""
+
+    labels: List[str] = Field(default_factory=list, description="Label names on the project")
 
 
 class ProjectListResponse(BaseModel):
