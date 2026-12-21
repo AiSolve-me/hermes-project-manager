@@ -924,6 +924,88 @@ await scenario('I: the Recent commits section reads /commits and renders the com
   assert.ok(text().includes('abc1234'), 'the commit hash is not rendered')
 })
 
+// The relative ages. The dates are built from Date.now() inside the scenario,
+// and the expected text comes from Intl itself, so neither goes stale.
+const HOUR_MS = 3600000
+const DAY_MS = 24 * HOUR_MS
+const isoAgo = ms => new Date(Date.now() - ms).toISOString()
+const intlAge = (value, unit) =>
+  new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'short' }).format(value, unit)
+
+// The age is the "· <age>" span of the card's meta line.
+const cardAge = name => {
+  const span = [...cardOf(name).querySelectorAll('span.pm-meta')].find(node => node.textContent.startsWith('· '))
+
+  assert.ok(span, `the ${name} card renders no age`)
+
+  return span.textContent.slice(2)
+}
+
+// The age is what follows "<author> · " at the end of the commit's row.
+const commitAge = (section, message) => {
+  const row = section.querySelector(`li[title="${message}"]`)
+
+  assert.ok(row, `no commit row for "${message}"`)
+
+  return row.lastElementChild.textContent.replace('Ada · ', '')
+}
+
+const stubCardDates = dates =>
+  stubs.set('GET /projects?page=1&page_size=21', {
+    ...PROJECTS,
+    projects: PROJECTS.projects.map(project => ({ ...project, last_commit_date: dates[project.name] }))
+  })
+
+const stubCommitDates = dates =>
+  stubs.set('GET /projects/beta/commits', {
+    commits: Object.entries(dates).map(([message, date], index) => ({
+      author: 'Ada',
+      date,
+      hash: `${index}bc1234def5678`,
+      message
+    }))
+  })
+
+await scenario('I: a project card shows the real age of its last commit', async () => {
+  stubCardDates({ alpha: isoAgo(3 * HOUR_MS), beta: isoAgo(5 * DAY_MS) })
+
+  await mount()
+
+  assert.notEqual(cardAge('alpha'), 'just now', 'a 3-hour-old commit is shown as "just now"')
+  assert.equal(cardAge('alpha'), intlAge(-3, 'hour'))
+  assert.notEqual(cardAge('beta'), 'just now', 'a 5-day-old commit is shown as "just now"')
+  assert.equal(cardAge('beta'), intlAge(-5, 'day'))
+})
+
+await scenario('I: the Recent commits rows show the real age of each commit', async () => {
+  stubCommitDates({ 'three hours old': isoAgo(3 * HOUR_MS), 'five days old': isoAgo(5 * DAY_MS) })
+
+  await mount()
+  await selectProject('beta')
+
+  const section = await openDisclosure('Recent commits')
+
+  assert.notEqual(commitAge(section, 'three hours old'), 'just now', 'a 3-hour-old commit is shown as "just now"')
+  assert.equal(commitAge(section, 'three hours old'), intlAge(-3, 'hour'))
+  assert.notEqual(commitAge(section, 'five days old'), 'just now', 'a 5-day-old commit is shown as "just now"')
+  assert.equal(commitAge(section, 'five days old'), intlAge(-5, 'day'))
+})
+
+await scenario('I: a commit from a few seconds ago shows "just now"', async () => {
+  stubCardDates({ alpha: isoAgo(5000), beta: isoAgo(5000) })
+  stubCommitDates({ 'seconds old': isoAgo(5000) })
+
+  await mount()
+
+  assert.equal(cardAge('beta'), 'just now')
+
+  await selectProject('beta')
+
+  const section = await openDisclosure('Recent commits')
+
+  assert.equal(commitAge(section, 'seconds old'), 'just now')
+})
+
 // J. Worktrees: list, select, delete with force, and the dirty checkout.
 await scenario('J: the worktree list renders the rows with their badges', async () => {
   await mount()
