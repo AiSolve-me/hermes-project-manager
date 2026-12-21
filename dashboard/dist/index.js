@@ -45,6 +45,9 @@
     });
   }
 
+  // Shared GET /labels promise — one catalogue request per dashboard session.
+  var labelCatalogPromise = null;
+
   function LoadingState() {
     var SDK = window.__HERMES_PLUGIN_SDK__;
     var React = SDK.React;
@@ -611,6 +614,20 @@
     );
   }
 
+  function getLabelCatalog() {
+    // One catalogue for the whole dashboard: every card's editor reuses it.
+    // The promise is dropped on failure so the next open can retry.
+    if (!labelCatalogPromise) {
+      labelCatalogPromise = apiFetch("/labels").then(function(response) {
+        return (response && response.labels) ? response.labels : [];
+      }).catch(function(err) {
+        labelCatalogPromise = null;
+        throw err;
+      });
+    }
+    return labelCatalogPromise;
+  }
+
   function ProjectCard(props) {
     var SDK = window.__HERMES_PLUGIN_SDK__;
     var React = SDK.React;
@@ -626,6 +643,8 @@
     var onSync = props.onSync;
     var onToast = props.onToast;
 
+    var useState = SDK.hooks.useState;
+    var useEffect = SDK.hooks.useEffect;
     var copyState = useState({ copied: false, branchCopied: null });
     var copied = copyState[0].copied;
     var branchCopied = copyState[0].branchCopied;
@@ -635,6 +654,29 @@
     var pulling = syncState[0].pulling;
     var pullResult = syncState[0].pullResult;
     var setPullState = syncState[1];
+
+    // Chips for this card: the list endpoint already carries labels per
+    // project; a local copy lets the editor update this card without
+    // waiting for a refetch of the whole list.
+    var labelsState = useState(project.labels || []);
+    var projectLabels = labelsState[0];
+    var setProjectLabels = labelsState[1];
+
+    // Inline "Labels" editor: catalogue (shared, loaded once) + checked ids.
+    var labelsEditorState = useState({
+      open: false,
+      catalogue: null,
+      selectedIds: [],
+      saving: false,
+      loadingCatalogue: false,
+      error: null
+    });
+    var labelsEditor = labelsEditorState[0];
+    var setLabelsEditor = labelsEditorState[1];
+
+    useEffect(function() {
+      setProjectLabels(project.labels || []);
+    }, [project.labels]);
 
     function truncateCommit(msg, maxLen) {
       maxLen = maxLen || 60;
@@ -707,6 +749,136 @@
         });
     }
 
+    function openLabelsEditor(e) {
+      if (e && e.stopPropagation) e.stopPropagation();
+      if (labelsEditor.open) return;
+      setLabelsEditor(Object.assign({}, labelsEditor, {
+        open: true,
+        saving: false,
+        error: null,
+        catalogue: labelsEditor.catalogue,
+        selectedIds: labelsEditor.selectedIds,
+        loadingCatalogue: !labelsEditor.catalogue
+      }));
+      if (labelsEditor.catalogue) {
+        setLabelsEditor(function(prev) {
+          return Object.assign({}, prev, {
+            loadingCatalogue: false,
+            selectedIds: prev.catalogue
+              .filter(function(label) { return projectLabels.indexOf(label.name) !== -1; })
+              .map(function(label) { return label.id; })
+          });
+        });
+        return;
+      }
+      getLabelCatalog().then(function(catalogue) {
+        setLabelsEditor(function(prev) {
+          return Object.assign({}, prev, {
+            catalogue: catalogue,
+            loadingCatalogue: false,
+            selectedIds: catalogue
+              .filter(function(label) { return projectLabels.indexOf(label.name) !== -1; })
+              .map(function(label) { return label.id; })
+          });
+        });
+      }).catch(function(err) {
+        setLabelsEditor(function(prev) {
+          return Object.assign({}, prev, {
+            loadingCatalogue: false,
+            error: (err && err.message) ? err.message : "Failed to load labels"
+          });
+        });
+      });
+    }
+
+    function closeLabelsEditor() {
+      setLabelsEditor(function(prev) {
+        return Object.assign({}, prev, { open: false, saving: false, error: null, selectedIds: [] });
+      });
+    }
+
+    function toggleLabel(id, checked) {
+      setLabelsEditor(function(prev) {
+        var next = prev.selectedIds.slice();
+        var index = next.indexOf(id);
+        if (checked && index === -1) next.push(id);
+        else if (!checked && index !== -1) next.splice(index, 1);
+        return Object.assign({}, prev, { selectedIds: next, error: null });
+      });
+    }
+
+    function saveLabels(e) {
+      if (e && e.preventDefault) e.preventDefault();
+      if (labelsEditor.saving) return;
+      setLabelsEditor(function(prev) {
+        return Object.assign({}, prev, { saving: true, error: null });
+      });
+      apiFetch("/projects/" + encodeURIComponent(project.name) + "/labels", {
+        method: "PUT",
+        body: JSON.stringify({ label_ids: labelsEditor.selectedIds })
+      }).then(function(response) {
+        var names = (response && response.labels) ? response.labels : [];
+        setProjectLabels(names);
+        setLabelsEditor(function(prev) {
+          return Object.assign({}, prev, { saving: false, open: false, selectedIds: [], error: null });
+        });
+        if (typeof onToast === "function") onToast({ message: "Labels updated", type: "success" });
+      }).catch(function(err) {
+        setLabelsEditor(function(prev) {
+          return Object.assign({}, prev, {
+            saving: false,
+            error: (err && err.message) ? err.message : "Failed to save labels"
+          });
+        });
+      });
+    }
+
+    function renderLabelsEditor() {
+      if (!labelsEditor.open) return null;
+      var catalogue = labelsEditor.catalogue;
+      var list = null;
+      if (labelsEditor.loadingCatalogue) {
+        list = h("div", { className: "text-sm text-muted-foreground" }, "Loading labels...");
+      } else if (catalogue) {
+        list = h("div", { className: "max-h-48 overflow-y-auto space-y-1" },
+          catalogue.map(function(label) {
+            return h("label", {
+              key: label.id,
+              className: "flex items-center gap-2 text-sm cursor-pointer"
+            },
+              h("input", {
+                type: "checkbox",
+                checked: labelsEditor.selectedIds.indexOf(label.id) !== -1,
+                disabled: labelsEditor.saving,
+                onChange: function(e) { toggleLabel(label.id, e.target.checked); }
+              }),
+              label.name
+            );
+          })
+        );
+      }
+      return h("div", {
+        className: "mt-2 rounded-md border border-border bg-muted/40 p-3 space-y-2",
+        role: "group",
+        "aria-label": "Edit project labels"
+      },
+        h("div", { className: "flex items-center justify-between" },
+          h("span", { className: "text-sm font-medium" }, "Labels"),
+          h("button", {
+            type: "button",
+            onClick: closeLabelsEditor,
+            className: "text-xs text-muted-foreground hover:text-foreground"
+          }, "Close")
+        ),
+        list,
+        labelsEditor.error ? h("p", { className: "text-sm text-destructive", role: "alert" }, labelsEditor.error) : null,
+        h("div", { className: "flex justify-end gap-2" },
+          h(Button, { type: "button", variant: "outline", size: "sm", onClick: closeLabelsEditor, disabled: labelsEditor.saving }, "Cancel"),
+          h(Button, { type: "button", size: "sm", onClick: saveLabels, disabled: labelsEditor.saving || !catalogue }, labelsEditor.saving ? "Saving..." : "Save")
+        )
+      );
+    }
+
     function normalizeRemoteUrl(url) {
       if (!url) return null;
       // Convert SSH URL to HTTPS: git@host:user/repo.git → https://host/user/repo.git
@@ -759,13 +931,13 @@
 
     return h(Card, { className: "hover:shadow-md transition-shadow h-full" },
       h(CardHeader, { className: "pb-1 px-3 pt-3" },
-        h("div", { className: "flex items-center justify-between gap-2" },
+        h("div", { className: "flex items-center justify-between gap-2 min-w-0" },
           h(CardTitle, {
             className: "text-sm font-semibold truncate cursor-pointer hover:text-blue-600 dark:hover:text-blue-400 transition-colors",
             onClick: openGit,
             title: project.remote_url ? "Click to open Git repository" : "No remote URL"
           }, project.name || "Unnamed project"),
-          h("div", { className: "flex items-center gap-2 shrink-0" },
+          h("div", { className: "flex flex-wrap items-center justify-end gap-1 min-w-0 max-w-[60%]" },
             currentBranch ? h(Badge, { variant: "outline", className: "text-xs font-mono" },
               h("svg", { width: 12, height: 12, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round", className: "mr-1 inline-block" }, h("path", { d: "M6 3v12" }), h("circle", { cx: "18", cy: "6", r: 3 }), h("circle", { cx: "6", cy: "18", r: 3 }), h("path", { d: "M18 9a9 9 0 0 1-9 9" })),
               currentBranch
@@ -791,12 +963,27 @@
             },
               h("span", { className: "animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75" }),
               h("span", { className: "relative inline-flex rounded-full h-3 w-3 bg-red-500" })
-            ) : null
+            ) : null,
+            projectLabels.length > 0 ? h("div", {
+              className: "flex flex-wrap items-center gap-1 min-w-0"
+            }, projectLabels.map(function(label, index) {
+              return h("span", {
+                key: "label-chip-" + index,
+                className: "inline-flex items-center px-1.5 py-0.5 rounded bg-secondary text-secondary-foreground text-[10px] font-medium max-w-[8rem] truncate",
+                title: label
+              }, label);
+            })) : null
           )
         )
       ),
       h(CardContent, { className: "pt-0 px-3 pb-3" },
         h("div", { className: "space-y-1.5" },
+          h(Button, {
+            size: "sm",
+            variant: "outline",
+            onClick: openLabelsEditor,
+            disabled: labelsEditor.saving
+          }, "Labels"),
           project.path ? h("div", { className: "flex items-center gap-1.5" },
           h("code", {
             className: "text-xs bg-muted text-foreground border border-border px-1.5 py-0.5 rounded cursor-pointer hover:bg-accent hover:text-accent-foreground transition-colors truncate",
@@ -804,6 +991,7 @@
             onClick: copyPath
           }, copied ? "\u2713 Copied!" : project.path)
           ) : null,
+          renderLabelsEditor(),
 
           // Working tree status row — rendered from project.{ahead,behind,is_dirty}
           // so the badges appear immediately on mount with 0 extra API calls.
