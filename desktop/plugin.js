@@ -1385,9 +1385,11 @@ const shortRemote = url => {
 const relativeAge = iso => {
   const ms = Date.parse(iso)
   if (!Number.isFinite(ms)) return null
-  const rel = relativeTime(ms)
-  // Intl signs the past with '-'; this reads better as "3 days ago".
-  return rel.startsWith('-') ? `${rel.slice(1)} ago` : 'just now'
+  // Under a minute (or slightly ahead, on clock skew) Intl says "now" or
+  // "5 sec. ago"; "just now" reads better.
+  if (Date.now() - ms < 60000) return 'just now'
+  // The SDK returns a finished, localized string: "2 hr. ago", "5 days ago".
+  return relativeTime(ms)
 }
 
 /**
