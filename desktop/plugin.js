@@ -177,6 +177,22 @@ const fetchProjects = (page = 1, pageSize = 21, query = '') =>
 
 const refreshProjects = () => door()('/projects/refresh', { method: 'POST' })
 
+/**
+ * GET /labels -> {labels: [{id, name, sort_order}]}. The catalogue is loaded
+ * once per page and shared by every card's editor, so opening a card never
+ * refetches it.
+ */
+const fetchLabels = () => door()('/labels')
+
+/**
+ * PUT /projects/{name}/labels with the FULL new id set — the route replaces
+ * the project's set, so a diff would drop the unchecked labels. Resolves
+ * {labels: [name...]} in catalogue order; a refusal throws the contract
+ * error, which errorText turns into a readable string.
+ */
+const setProjectLabels = (name, ids) =>
+  door()(`${proj(name)}/labels`, { method: 'PUT', body: { label_ids: ids } })
+
 const fetchGitStatus = name => door()(`${proj(name)}/git-status`)
 
 const fetchDiff = (name, file) =>
@@ -1736,16 +1752,61 @@ function ProjectCard({
   busyPath,
   onCardAction,
   onOpenRemote,
-  onOpenBranch
+  onOpenBranch,
+  // The catalogue is shared by every card from the page (loaded once); the
+  // card only owns which of its entries are checked and whether it is open.
+  labelCatalog,
+  labels,
+  onLabelsSaved
 }) {
   const branch = project.current_branch || 'DETACHED'
   const age = project.last_commit_date ? relativeAge(project.last_commit_date) : null
   const isBusy = busyPath === project.name
+  const labelNames = labels ?? []
   // A session can only be aimed at a folder where the SDK exposes the
   // gateway door; an older desktop without it shows the button disabled
   // rather than a button that always fails.
   const canOpenSession =
     typeof host?.request === 'function' && typeof host?.openSession === 'function' && !!project.path
+
+  // The label checklist is per-card UI state: opening one card's editor must
+  // never leak checked boxes into another card. The draft starts from the
+  // server's current labels at the moment the editor opens.
+  const [labelsOpen, setLabelsOpen] = useState(false)
+  const [draftIds, setDraftIds] = useState([])
+  const [labelsSaving, setLabelsSaving] = useState(false)
+  const [labelsError, setLabelsError] = useState(null)
+
+  const openLabels = () => {
+    setDraftIds(labelCatalog.filter(label => labelNames.includes(label.name)).map(label => label.id))
+    setLabelsError(null)
+    setLabelsOpen(true)
+  }
+
+  const toggleLabel = id => {
+    setDraftIds(current => (current.includes(id) ? current.filter(value => value !== id) : [...current, id]))
+  }
+
+  const saveLabels = async () => {
+    if (labelsSaving) return
+    setLabelsSaving(true)
+    setLabelsError(null)
+    try {
+      const result = await setProjectLabels(project.name, draftIds)
+      // The route echoes the resulting names; fall back to the catalogue so
+      // a body without labels still paints the right chips.
+      const saved =
+        result?.labels ?? draftIds.map(id => labelCatalog.find(label => label.id === id)?.name).filter(Boolean)
+      setLabelsOpen(false)
+      onLabelsSaved?.(project.name, saved)
+    } catch (err) {
+      // Stay on the checklist with the reason, so a rejected save keeps the
+      // user's selection instead of dropping it on the floor.
+      setLabelsError(errorText(err))
+    } finally {
+      setLabelsSaving(false)
+    }
+  }
 
   // Per-card actions, matching the web dashboard's rules: Pull is refused by
   // the backend on a dirty tree, and Commit only makes sense when there is
@@ -1830,6 +1891,16 @@ function ProjectCard({
           createElement(Codicon, { name: 'source-control', size: '0.85em' }),
           createElement('span', null, branch)
         ),
+        // The project's labels, right after the branch chip. Empty means no
+        // chips at all — a card with none must not gain an empty row.
+        ...labelNames.map(name =>
+          createElement(
+            'span',
+            { key: name, className: 'pm-chip', title: `Label: ${name}` },
+            createElement(Codicon, { name: 'tag', size: '0.8em' }),
+            createElement('span', null, name)
+          )
+        ),
         project.branch_count > 0
           ? createElement(Badge, { variant: 'muted', size: 'xs', title: 'local branches' }, `${project.branch_count} br`)
           : null,
@@ -1868,6 +1939,9 @@ function ProjectCard({
       project.is_dirty
         ? action('Commit', 'Commit the staged changes', false, () => onCardAction('commit', project.name), 'check')
         : null,
+      // The project's labels are editable in place: the checklist lives inside the
+      // card so the save cannot lose the context the user is looking at.
+      action('Labels', 'Edit the labels of this project', false, openLabels, 'tag'),
       // A fresh session in the project's own folder. The web dashboard's
       // "open in workspace" is the same idea; the desktop can do it
       // directly, because the gateway takes the folder on session.create.
@@ -1892,6 +1966,71 @@ function ProjectCard({
       'data-card': project.name
     },
     head,
+    // The inline checklist replaces nothing else — it opens under the card
+    // head and stays there until Save or Cancel, so the project's position
+    // in the list does not move while the user edits.
+    labelsOpen
+      ? createElement(
+          'div',
+          {
+            className: 'border-t border-[var(--ui-stroke-secondary)] px-3 py-2',
+            'data-label-editor': project.name
+          },
+          createElement('div', { className: 'mb-1 text-xs font-medium' }, 'Labels'),
+          labelCatalog.length === 0
+            ? createElement(
+                'div',
+                { role: 'status', className: 'text-xs text-muted-foreground' },
+                labelsError ?? 'No labels in the catalogue yet.'
+              )
+            : createElement(
+                'div',
+                { className: 'flex flex-wrap gap-x-3 gap-y-1' },
+                labelCatalog.map(label =>
+                  createElement(
+                    'label',
+                    { key: label.id, className: 'inline-flex items-center gap-1.5 text-xs' },
+                    createElement('input', {
+                      type: 'checkbox',
+                      checked: draftIds.includes(label.id),
+                      onChange: () => toggleLabel(label.id)
+                    }),
+                    label.name
+                  )
+                )
+              ),
+          labelsError
+            ? createElement('div', { role: 'alert', className: 'mt-1 text-xs text-destructive' }, labelsError)
+            : null,
+          createElement(
+            'div',
+            { className: 'mt-2 flex gap-1' },
+            createElement(
+              'button',
+              {
+                type: 'button',
+                // No catalogue means no ids to send — saving would PUT an
+                // empty set and silently strip every label off the project.
+                disabled: labelsSaving || labelCatalog.length === 0,
+                onClick: saveLabels,
+                className:
+                  'h-7 rounded-[6px] border border-[var(--ui-stroke-focus)] px-3 text-xs disabled:opacity-50'
+              },
+              labelsSaving ? 'Saving…' : 'Save'
+            ),
+            createElement(
+              'button',
+              {
+                type: 'button',
+                onClick: () => setLabelsOpen(false),
+                className:
+                  'h-7 rounded-[6px] border border-[var(--ui-stroke-secondary)] px-3 text-xs hover:bg-accent/10'
+              },
+              'Cancel'
+            )
+          )
+        )
+      : null,
     // A card-action failure renders on ITS OWN card, unselected, so a
     // rejected fetch is visible where the user clicked it.
     cardError
@@ -1983,6 +2122,28 @@ function ProjectsPage() {
   const [watchOpen, setWatchOpen] = usePersistentState('watchOpen', false)
   const [pullingAll, setPullingAll] = useState(false)
   const [notice, setNotice] = useState(null)
+  // The label catalogue is fetched once per page and shared by every card's
+  // editor. A failure here must not hide the project list — the cards still
+  // work, only label editing is unavailable.
+  const [labelCatalog, setLabelCatalog] = useState([])
+  const [labelError, setLabelError] = useState(null)
+
+  useEffect(() => {
+    let live = true
+    fetchLabels().then(
+      res => {
+        if (!live) return
+        setLabelCatalog(res?.labels ?? [])
+        setLabelError(null)
+      },
+      err => {
+        if (live) setLabelError(errorText(err))
+      }
+    )
+    return () => {
+      live = false
+    }
+  }, [])
 
   const query = useDebounced(search)
   const client = useQueryClient()
@@ -2189,6 +2350,19 @@ function ProjectsPage() {
     }
   }
 
+  // A saved set goes straight into the list cache, so the card's chips update
+  // without a refetch and without touching the other pages' data.
+  const onLabelsSaved = (name, savedLabels) => {
+    client.setQueryData(projectsKey(query, page), old =>
+      old
+        ? {
+            ...old,
+            projects: (old.projects ?? []).map(p => (p.name === name ? { ...p, labels: savedLabels } : p))
+          }
+        : old
+    )
+  }
+
   const projects = data?.projects ?? []
   const pageCount = data?.page_count ?? 1
   const total = query ? data?.total_filtered ?? 0 : data?.total ?? 0
@@ -2263,6 +2437,16 @@ function ProjectsPage() {
           'div',
           { role: 'status', 'data-notice': notice, className: 'rounded-[6px] border border-[var(--ui-stroke-secondary)] p-2 text-xs text-muted-foreground' },
           notice
+        )
+      : null,
+
+    // The catalogue is needed for label editing, not for the list itself, so
+    // it gets its own line rather than masking the projects.
+    labelError
+      ? createElement(
+          'div',
+          { role: 'alert', 'data-labels-error': labelError, className: 'rounded-[6px] border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive' },
+          `Labels: ${labelError}`
         )
       : null,
 
@@ -2367,7 +2551,10 @@ function ProjectsPage() {
               busyPath,
               onCardAction,
               onOpenRemote,
-              onOpenBranch
+              onOpenBranch,
+              labelCatalog,
+              labels: project.labels ?? [],
+              onLabelsSaved
             })
           )
         )
