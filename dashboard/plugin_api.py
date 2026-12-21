@@ -48,6 +48,12 @@ from models import (
     WatchPathItem,
     WatchPathListResponse,
     AddWatchPathRequest,
+    LabelItem,
+    LabelListResponse,
+    LabelCreateRequest,
+    LabelRenameRequest,
+    ProjectLabelsRequest,
+    ProjectLabelsResponse,
 )
 from git_scanner import (
     scan_all_projects,
@@ -77,6 +83,13 @@ from db import (
     reorder_watch_paths,
     rename_watch_path,
     list_latest_scans_paginated,
+    list_labels,
+    create_label,
+    rename_label,
+    delete_label,
+    get_labels_for_paths,
+    set_project_labels,
+    get_paths_with_label,
 )
 
 # ---------------------------------------------------------------------------
@@ -182,6 +195,62 @@ async def _annotate_docker(projects: list[ProjectItem]) -> None:
         item.docker_ports = ports
 
 
+def _fill_labels(projects: list[ProjectItem]) -> None:
+    """Stamp the project's label names onto each item (one bulk DB call).
+
+    Labels are keyed by absolute path, so a whole page costs a single
+    ``get_labels_for_paths`` lookup instead of one query per project.
+    """
+    paths = [item.path for item in projects]
+    if not paths:
+        return
+    labels_by_path = get_labels_for_paths(paths)
+    for item in projects:
+        item.labels = labels_by_path.get(item.path, [])
+
+
+def _project_sort_key(row: dict) -> tuple:
+    """Mirror the /projects ordering: sort_order ASC, last_commit_date DESC, name ASC."""
+    date = row.get("last_commit_date")
+    ts: Optional[float] = None
+    if date:
+        try:
+            ts = datetime.fromisoformat(str(date)).timestamp()
+        except ValueError:
+            ts = None
+    return (
+        int(row.get("watch_path_sort_order", 0) or 0),
+        0 if ts is None else 1,
+        -ts if ts is not None else 0.0,
+        str(row.get("project_name") or ""),
+    )
+
+
+def _row_matches_q(row: dict, q: str) -> bool:
+    """Case-insensitive substring match mirroring list_latest_scans_paginated()."""
+    needle = q.lower()
+    if not needle:
+        return True
+    for field in ("project_name", "path", "remote_url", "current_branch"):
+        value = row.get(field)
+        if value and needle in str(value).lower():
+            return True
+    return False
+
+
+def _invalidate_projects_cache() -> None:
+    """Drop every cached ``/projects`` payload after a label write.
+
+    The list endpoint caches full responses (including ``labels``) for
+    60s, so a write has to clear the whole namespaced set or clients
+    keep seeing the previous label set.
+    """
+    try:
+        cache.delete_pattern("project_manager:projects")
+    except Exception:
+        log.exception("invalidate_projects_cache: could not clear project list cache")
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -261,6 +330,7 @@ async def list_projects(
     q: str = "",
     page: int = 1,
     page_size: int = 21,
+    label: str = "",
 ) -> ProjectListResponse:
     """Return a paginated, searchable list of all discovered git projects.
 
@@ -276,6 +346,10 @@ async def list_projects(
         page_size: number of projects per page. Must be one of
             ``9``, ``21`` or ``27``; any other value is rejected with
             HTTP 400.
+        label: when non-empty, keep only projects carrying that label
+            (matched case-insensitively) and paginate *that* filtered
+            set, so ``total`` / ``total_filtered`` / ``page_count``
+            describe the filter. Empty string returns every project.
 
     Returns:
         ``ProjectListResponse`` with the page slice, total / filtered
@@ -284,9 +358,10 @@ async def list_projects(
 
     Caching:
         Results are cached in-memory under a namespaced key derived
-        from the (q, page, page_size) tuple with a 60s TTL. The cache
-        is invalidated by ``POST /projects/refresh`` (wildcard delete
-        on ``project_manager:projects*``).
+        from the (q, label, page, page_size) tuple with a 60s TTL. The
+        cache is invalidated by ``POST /projects/refresh`` (wildcard
+        delete on ``project_manager:projects*``) and by any label write
+        (``PUT /projects/{name}/labels``).
     """
     # ALLOWED_PAGE_SIZES, DEFAULT_PAGE_SIZE, list_latest_scans_paginated
     # are imported at module load time (see top of file). Importing them
@@ -296,10 +371,11 @@ async def list_projects(
     # late `from db import` resolves to the wrong module, producing
     # "cannot import name 'ALLOWED_PAGE_SIZES' from 'db'").
 
-    CACHE_KEY_TMPL = "project_manager:projects:q={q}:page={page}:size={size}"
+    CACHE_KEY_TMPL = "project_manager:projects:q={q}:label={label}:page={page}:size={size}"
     CACHE_TTL = 60
 
     q = (q or "").strip()
+    label = (label or "").strip()
     if page_size not in ALLOWED_PAGE_SIZES:
         raise HTTPException(
             status_code=400,
@@ -311,7 +387,7 @@ async def list_projects(
     if page < 1:
         page = 1
 
-    cache_key = CACHE_KEY_TMPL.format(q=q, page=page, size=page_size)
+    cache_key = CACHE_KEY_TMPL.format(q=q, label=label, page=page, size=page_size)
 
     try:
         # 1. Try cache -----------------------------------------------------------
@@ -322,10 +398,29 @@ async def list_projects(
             return response
 
         # 2. Read from DB (latest scan per project) ------------------------------
-        rows, total_filtered = list_latest_scans_paginated(
-            q=q, page=page, page_size=page_size
-        )
-        projects = [_db_row_to_project_item(row) for row in rows]
+        if label:
+            # The label predicate has no counterpart in
+            # list_latest_scans_paginated(), so read the latest-scan set,
+            # filter and paginate here — still before the response is
+            # built, so the totals describe the filtered set.
+            label_paths = set(get_paths_with_label(label))
+            candidates = [
+                row
+                for row in list_all_latest_scans()
+                if row.get("path") in label_paths
+            ]
+            if q:
+                candidates = [row for row in candidates if _row_matches_q(row, q)]
+            candidates.sort(key=_project_sort_key)
+            total_filtered = len(candidates)
+            offset = (page - 1) * page_size
+            page_rows = candidates[offset:offset + page_size]
+        else:
+            page_rows, total_filtered = list_latest_scans_paginated(
+                q=q, page=page, page_size=page_size
+            )
+        projects = [_db_row_to_project_item(row) for row in page_rows]
+        _fill_labels(projects)
 
         # Determine the timestamp of the most recent scan across all
         # projects so the UI can show "last refreshed at ...".
@@ -377,6 +472,7 @@ async def get_project(name: str) -> ProjectItem:
     try:
         row = _handle_project_lookup(name)
         item = _db_row_to_project_item(row)
+        _fill_labels([item])
         await _annotate_docker([item])
         return item
     except HTTPException:
@@ -386,6 +482,129 @@ async def get_project(name: str) -> ProjectItem:
         raise HTTPException(
             status_code=500, detail=f"Unexpected error: {type(exc).__name__}"
         )
+
+
+@router.get("/labels", response_model=LabelListResponse)
+async def get_labels() -> LabelListResponse:
+    """Return the label catalogue ordered by display order."""
+    try:
+        return LabelListResponse(labels=list_labels())
+    except Exception as exc:
+        log.exception("get_labels: unexpected error")
+        raise HTTPException(
+            status_code=500, detail=f"Unexpected error: {type(exc).__name__}"
+        )
+
+
+@router.post("/labels", response_model=LabelItem)
+async def create_label_route(payload: LabelCreateRequest) -> LabelItem:
+    """Add a label to the catalogue.
+
+    HTTP 400 when the name is empty, longer than 40 characters or already
+    exists (case-insensitive). Invalidating the project list cache makes
+    the new catalogue entry visible to the dashboard immediately.
+    """
+    try:
+        item = create_label(payload.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        log.exception("create_label_route: unexpected error")
+        raise HTTPException(
+            status_code=500, detail=f"Unexpected error: {type(exc).__name__}"
+        )
+    _invalidate_projects_cache()
+    return LabelItem(**item)
+
+
+@router.patch("/labels/{label_id}", response_model=LabelItem)
+async def rename_label_route(
+    label_id: int, payload: LabelRenameRequest
+) -> LabelItem:
+    """Rename a catalogue label.
+
+    HTTP 404 when *label_id* is unknown, HTTP 400 on the same name
+    validation as ``POST /labels``. Renaming does not touch the
+    project_labels rows themselves, so the project list cache must be
+    cleared to refresh the labels shown on the cards.
+    """
+    try:
+        item = rename_label(label_id, payload.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        log.exception("rename_label_route: unexpected error for label_id=%s", label_id)
+        raise HTTPException(
+            status_code=500, detail=f"Unexpected error: {type(exc).__name__}"
+        )
+
+    if item is None:
+        raise HTTPException(status_code=404, detail=f"Label '{label_id}' not found")
+
+    _invalidate_projects_cache()
+    return LabelItem(**item)
+
+
+@router.delete("/labels/{label_id}")
+async def delete_label_route(label_id: int) -> dict:
+    """Delete a label from the catalogue and from every project.
+
+    Returns ``{"deleted": true}``; HTTP 404 when the id is unknown.
+    """
+    try:
+        deleted = delete_label(label_id)
+    except Exception as exc:
+        log.exception("delete_label_route: unexpected error for label_id=%s", label_id)
+        raise HTTPException(
+            status_code=500, detail=f"Unexpected error: {type(exc).__name__}"
+        )
+
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Label '{label_id}' not found")
+
+    _invalidate_projects_cache()
+    return {"deleted": True}
+
+
+@router.put("/projects/{name}/labels", response_model=ProjectLabelsResponse)
+async def set_project_labels_route(
+    name: str, payload: ProjectLabelsRequest
+) -> ProjectLabelsResponse:
+    """Replace the label set of a project.
+
+    The project is resolved with the standard project lookup, so an
+    unknown name returns the same 404 as every other project route.
+    Labels are stored under the project's absolute ``path``; an unknown
+    label id returns HTTP 400 and writes nothing.
+    """
+    try:
+        row = _handle_project_lookup(name)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.exception("set_project_labels_route: lookup failed for %s", name)
+        raise HTTPException(
+            status_code=500, detail=f"Unexpected error: {type(exc).__name__}"
+        )
+
+    project_path = row.get("path")
+    if not project_path:
+        raise HTTPException(
+            status_code=500, detail=f"Project '{name}' has no recorded path"
+        )
+
+    try:
+        labels = set_project_labels(project_path, payload.label_ids)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        log.exception("set_project_labels_route: unexpected error for %s", name)
+        raise HTTPException(
+            status_code=500, detail=f"Unexpected error: {type(exc).__name__}"
+        )
+
+    _invalidate_projects_cache()
+    return ProjectLabelsResponse(labels=labels)
 
 
 @router.get("/projects/{name}/branches", response_model=list[BranchItem])

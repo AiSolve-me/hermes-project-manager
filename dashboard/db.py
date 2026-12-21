@@ -186,6 +186,7 @@ def init_db() -> None:
     ensure_sort_order_column()
     ensure_project_scans_watch_path_sort_order_column()
     ensure_project_scans_ahead_behind_columns()
+    ensure_label_tables()
 
 
 # ---------------------------------------------------------------------------
@@ -635,3 +636,222 @@ def delete_watch_path(watch_path_id: int) -> int:
         )
         conn.commit()
         return cur.rowcount
+
+
+# ---------------------------------------------------------------------------
+# Label catalogue and project labels
+# ---------------------------------------------------------------------------
+
+DEFAULT_LABELS = ("aktív", "fejlesztés alatt", "kész", "demo", "archív")
+MAX_LABEL_NAME_LENGTH = 40
+
+
+def ensure_label_tables() -> None:
+    """Create the label tables, index and default seed (idempotent).
+
+    ``label_catalog`` holds the editable catalogue, ``project_labels`` the
+    many-to-many link keyed by the project's absolute ``path`` (same string
+    as ``project_scans.path``). The five defaults are seeded only while the
+    catalogue is still empty, so an explicitly emptied catalogue stays empty.
+    """
+    with get_db_pool().connection() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS label_catalog (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS project_labels (
+                project_path TEXT NOT NULL,
+                label_id INTEGER NOT NULL,
+                PRIMARY KEY (project_path, label_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_project_labels_label
+                ON project_labels(label_id);
+            """
+        )
+        conn.commit()
+        (count,) = conn.execute("SELECT COUNT(*) FROM label_catalog").fetchone()
+        if count == 0:
+            created_at = datetime.now(timezone.utc).isoformat()
+            conn.executemany(
+                "INSERT INTO label_catalog (name, sort_order, created_at) "
+                "VALUES (?, ?, ?)",
+                [
+                    (name, sort_order, created_at)
+                    for sort_order, name in enumerate(DEFAULT_LABELS)
+                ],
+            )
+            conn.commit()
+
+
+def _normalize_label_name(name: str) -> str:
+    """Strip and validate a catalogue name, returning the trimmed value."""
+    clean = name.strip()
+    if not clean:
+        raise ValueError("label name must not be empty")
+    if len(clean) > MAX_LABEL_NAME_LENGTH:
+        raise ValueError(
+            f"label name must be at most {MAX_LABEL_NAME_LENGTH} characters, got {len(clean)}"
+        )
+    return clean
+
+
+def _find_label_by_name(conn: sqlite3.Connection, name: str) -> sqlite3.Row | None:
+    """Return the catalogue row for a case-insensitive name, if any.
+
+    SQLite's NOCASE collation folds ASCII only, so 'aktív' and 'AKTÍV' would
+    not compare equal there; the catalogue is tiny, so fold in Python and keep
+    the UNIQUE NOCASE constraint as the ASCII-level backstop.
+    """
+    folded = name.casefold()
+    for row in conn.execute("SELECT id, name, sort_order FROM label_catalog"):
+        if row["name"].casefold() == folded:
+            return row
+    return None
+
+
+def list_labels() -> list[dict]:
+    """Return the catalogue ordered by sort_order, then id."""
+    with get_db_pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT id, name, sort_order FROM label_catalog "
+            "ORDER BY sort_order ASC, id ASC"
+        ).fetchall()
+        return [
+            {"id": int(row["id"]), "name": row["name"], "sort_order": int(row["sort_order"])}
+            for row in rows
+        ]
+
+
+def create_label(name: str) -> dict:
+    """Add a catalogue entry. Returns the new row; ValueError on invalid name."""
+    clean = _normalize_label_name(name)
+    with get_db_pool().connection() as conn:
+        if _find_label_by_name(conn, clean) is not None:
+            raise ValueError(f"label already exists: {clean}")
+        next_row = conn.execute(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_sort_order FROM label_catalog"
+        ).fetchone()
+        sort_order = int(next_row["next_sort_order"])
+        created_at = datetime.now(timezone.utc).isoformat()
+        try:
+            cur = conn.execute(
+                "INSERT INTO label_catalog (name, sort_order, created_at) "
+                "VALUES (?, ?, ?)",
+                (clean, sort_order, created_at),
+            )
+        except sqlite3.IntegrityError:
+            # Lost a race with another writer between the check and the insert.
+            conn.rollback()
+            raise ValueError(f"label already exists: {clean}")
+        conn.commit()
+        return {"id": int(cur.lastrowid), "name": clean, "sort_order": sort_order}
+
+
+def rename_label(label_id: int, name: str) -> dict | None:
+    """Rename a catalogue entry. Returns the updated row, None if id unknown."""
+    clean = _normalize_label_name(name)
+    with get_db_pool().connection() as conn:
+        existing = conn.execute(
+            "SELECT id, name, sort_order FROM label_catalog WHERE id = ?",
+            (label_id,),
+        ).fetchone()
+        if existing is None:
+            return None
+        taken = _find_label_by_name(conn, clean)
+        if taken is not None and int(taken["id"]) != int(label_id):
+            raise ValueError(f"label already exists: {clean}")
+        cur = conn.execute(
+            "UPDATE label_catalog SET name = ? WHERE id = ?",
+            (clean, label_id),
+        )
+        conn.commit()
+        if cur.rowcount == 0:
+            return None
+        return {
+            "id": int(label_id),
+            "name": clean,
+            "sort_order": int(existing["sort_order"]),
+        }
+
+
+def delete_label(label_id: int) -> bool:
+    """Delete a catalogue entry and its project links. False if id unknown."""
+    with get_db_pool().connection() as conn:
+        conn.execute("DELETE FROM project_labels WHERE label_id = ?", (label_id,))
+        cur = conn.execute("DELETE FROM label_catalog WHERE id = ?", (label_id,))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def get_labels_for_paths(paths: list[str]) -> dict[str, list[str]]:
+    """Map each path to its label names ordered by sort_order; empty paths omitted."""
+    unique_paths = list(dict.fromkeys(paths))
+    if not unique_paths:
+        return {}
+    placeholders = ", ".join("?" for _ in unique_paths)
+    with get_db_pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT pl.project_path AS project_path, lc.name AS name "
+            "FROM project_labels pl "
+            "JOIN label_catalog lc ON lc.id = pl.label_id "
+            f"WHERE pl.project_path IN ({placeholders}) "
+            "ORDER BY lc.sort_order ASC, lc.id ASC",
+            unique_paths,
+        ).fetchall()
+    result: dict[str, list[str]] = {}
+    for row in rows:
+        result.setdefault(row["project_path"], []).append(row["name"])
+    return result
+
+
+def set_project_labels(project_path: str, label_ids: list[int]) -> list[str]:
+    """Replace a project's label set in one transaction. Returns resulting names.
+
+    Unknown ids raise ValueError before anything is written; duplicates in
+    ``label_ids`` are ignored.
+    """
+    ids = list(dict.fromkeys(int(label_id) for label_id in label_ids))
+    with get_db_pool().connection() as conn:
+        try:
+            if ids:
+                placeholders = ", ".join("?" for _ in ids)
+                rows = conn.execute(
+                    "SELECT id, name, sort_order FROM label_catalog "
+                    f"WHERE id IN ({placeholders}) "
+                    "ORDER BY sort_order ASC, id ASC",
+                    ids,
+                ).fetchall()
+                found = {int(row["id"]) for row in rows}
+                missing = next((label_id for label_id in ids if label_id not in found), None)
+                if missing is not None:
+                    raise ValueError(f"unknown label id: {missing}")
+            else:
+                rows = []
+            conn.execute("DELETE FROM project_labels WHERE project_path = ?", (project_path,))
+            conn.executemany(
+                "INSERT INTO project_labels (project_path, label_id) VALUES (?, ?)",
+                [(project_path, int(row["id"])) for row in rows],
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        return [row["name"] for row in rows]
+
+
+def get_paths_with_label(name: str) -> list[str]:
+    """Return the paths carrying a label (case-insensitive name match)."""
+    folded = name.casefold()
+    with get_db_pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT pl.project_path AS project_path, lc.name AS name "
+            "FROM project_labels pl "
+            "JOIN label_catalog lc ON lc.id = pl.label_id "
+            "ORDER BY pl.project_path ASC"
+        ).fetchall()
+        # NOCASE is ASCII-only, so fold here for non-ASCII label names too.
+        return [row["project_path"] for row in rows if row["name"].casefold() == folded]
