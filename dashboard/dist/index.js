@@ -45,9 +45,6 @@
     });
   }
 
-  // Shared GET /labels promise — one catalogue request per dashboard session.
-  var labelCatalogPromise = null;
-
   function LoadingState() {
     var SDK = window.__HERMES_PLUGIN_SDK__;
     var React = SDK.React;
@@ -614,20 +611,6 @@
     );
   }
 
-  function getLabelCatalog() {
-    // One catalogue for the whole dashboard: every card's editor reuses it.
-    // The promise is dropped on failure so the next open can retry.
-    if (!labelCatalogPromise) {
-      labelCatalogPromise = apiFetch("/labels").then(function(response) {
-        return (response && response.labels) ? response.labels : [];
-      }).catch(function(err) {
-        labelCatalogPromise = null;
-        throw err;
-      });
-    }
-    return labelCatalogPromise;
-  }
-
   function ProjectCard(props) {
     var SDK = window.__HERMES_PLUGIN_SDK__;
     var React = SDK.React;
@@ -643,8 +626,6 @@
     var onSync = props.onSync;
     var onToast = props.onToast;
 
-    var useState = SDK.hooks.useState;
-    var useEffect = SDK.hooks.useEffect;
     var copyState = useState({ copied: false, branchCopied: null });
     var copied = copyState[0].copied;
     var branchCopied = copyState[0].branchCopied;
@@ -654,29 +635,6 @@
     var pulling = syncState[0].pulling;
     var pullResult = syncState[0].pullResult;
     var setPullState = syncState[1];
-
-    // Chips for this card: the list endpoint already carries labels per
-    // project; a local copy lets the editor update this card without
-    // waiting for a refetch of the whole list.
-    var labelsState = useState(project.labels || []);
-    var projectLabels = labelsState[0];
-    var setProjectLabels = labelsState[1];
-
-    // Inline "Labels" editor: catalogue (shared, loaded once) + checked ids.
-    var labelsEditorState = useState({
-      open: false,
-      catalogue: null,
-      selectedIds: [],
-      saving: false,
-      loadingCatalogue: false,
-      error: null
-    });
-    var labelsEditor = labelsEditorState[0];
-    var setLabelsEditor = labelsEditorState[1];
-
-    useEffect(function() {
-      setProjectLabels(project.labels || []);
-    }, [project.labels]);
 
     function truncateCommit(msg, maxLen) {
       maxLen = maxLen || 60;
@@ -749,126 +707,6 @@
         });
     }
 
-    function openLabelsEditor(e) {
-      if (e && e.stopPropagation) e.stopPropagation();
-      if (labelsEditor.open) return;
-      // Always re-resolve the shared catalogue: a per-card copy goes stale after rename/delete.
-      setLabelsEditor(Object.assign({}, labelsEditor, {
-        open: true,
-        saving: false,
-        error: null,
-        catalogue: null,
-        selectedIds: [],
-        loadingCatalogue: true
-      }));
-      getLabelCatalog().then(function(catalogue) {
-        setLabelsEditor(function(prev) {
-          return Object.assign({}, prev, {
-            catalogue: catalogue,
-            loadingCatalogue: false,
-            selectedIds: catalogue
-              .filter(function(label) { return projectLabels.indexOf(label.name) !== -1; })
-              .map(function(label) { return label.id; })
-          });
-        });
-      }).catch(function(err) {
-        setLabelsEditor(function(prev) {
-          return Object.assign({}, prev, {
-            loadingCatalogue: false,
-            error: (err && err.message) ? err.message : "Failed to load labels"
-          });
-        });
-      });
-    }
-
-    function closeLabelsEditor() {
-      setLabelsEditor(function(prev) {
-        return Object.assign({}, prev, { open: false, saving: false, error: null, selectedIds: [] });
-      });
-    }
-
-    function toggleLabel(id, checked) {
-      setLabelsEditor(function(prev) {
-        var next = prev.selectedIds.slice();
-        var index = next.indexOf(id);
-        if (checked && index === -1) next.push(id);
-        else if (!checked && index !== -1) next.splice(index, 1);
-        return Object.assign({}, prev, { selectedIds: next, error: null });
-      });
-    }
-
-    function saveLabels(e) {
-      if (e && e.preventDefault) e.preventDefault();
-      if (labelsEditor.saving) return;
-      setLabelsEditor(function(prev) {
-        return Object.assign({}, prev, { saving: true, error: null });
-      });
-      apiFetch("/projects/" + encodeURIComponent(project.name) + "/labels", {
-        method: "PUT",
-        body: JSON.stringify({ label_ids: labelsEditor.selectedIds })
-      }).then(function(response) {
-        var names = (response && response.labels) ? response.labels : [];
-        setProjectLabels(names);
-        setLabelsEditor(function(prev) {
-          return Object.assign({}, prev, { saving: false, open: false, selectedIds: [], error: null });
-        });
-        if (typeof onToast === "function") onToast({ message: "Labels updated", type: "success" });
-      }).catch(function(err) {
-        setLabelsEditor(function(prev) {
-          return Object.assign({}, prev, {
-            saving: false,
-            error: (err && err.message) ? err.message : "Failed to save labels"
-          });
-        });
-      });
-    }
-
-    function renderLabelsEditor() {
-      if (!labelsEditor.open) return null;
-      var catalogue = labelsEditor.catalogue;
-      var list = null;
-      if (labelsEditor.loadingCatalogue) {
-        list = h("div", { className: "text-sm text-muted-foreground" }, "Loading labels...");
-      } else if (catalogue) {
-        list = h("div", { className: "max-h-48 overflow-y-auto space-y-1" },
-          catalogue.map(function(label) {
-            return h("label", {
-              key: label.id,
-              className: "flex items-center gap-2 text-sm cursor-pointer"
-            },
-              h("input", {
-                type: "checkbox",
-                checked: labelsEditor.selectedIds.indexOf(label.id) !== -1,
-                disabled: labelsEditor.saving,
-                onChange: function(e) { toggleLabel(label.id, e.target.checked); }
-              }),
-              label.name
-            );
-          })
-        );
-      }
-      return h("div", {
-        className: "mt-2 rounded-md border border-border bg-muted/40 p-3 space-y-2",
-        role: "group",
-        "aria-label": "Edit project labels"
-      },
-        h("div", { className: "flex items-center justify-between" },
-          h("span", { className: "text-sm font-medium" }, "Labels"),
-          h("button", {
-            type: "button",
-            onClick: closeLabelsEditor,
-            className: "text-xs text-muted-foreground hover:text-foreground"
-          }, "Close")
-        ),
-        list,
-        labelsEditor.error ? h("p", { className: "text-sm text-destructive", role: "alert" }, labelsEditor.error) : null,
-        h("div", { className: "flex justify-end gap-2" },
-          h(Button, { type: "button", variant: "outline", size: "sm", onClick: closeLabelsEditor, disabled: labelsEditor.saving }, "Cancel"),
-          h(Button, { type: "button", size: "sm", onClick: saveLabels, disabled: labelsEditor.saving || !catalogue }, labelsEditor.saving ? "Saving..." : "Save")
-        )
-      );
-    }
-
     function normalizeRemoteUrl(url) {
       if (!url) return null;
       // Convert SSH URL to HTTPS: git@host:user/repo.git → https://host/user/repo.git
@@ -921,13 +759,13 @@
 
     return h(Card, { className: "hover:shadow-md transition-shadow h-full" },
       h(CardHeader, { className: "pb-1 px-3 pt-3" },
-        h("div", { className: "flex items-center justify-between gap-2 min-w-0" },
+        h("div", { className: "flex items-center justify-between gap-2" },
           h(CardTitle, {
             className: "text-sm font-semibold truncate cursor-pointer hover:text-blue-600 dark:hover:text-blue-400 transition-colors",
             onClick: openGit,
             title: project.remote_url ? "Click to open Git repository" : "No remote URL"
           }, project.name || "Unnamed project"),
-          h("div", { className: "flex flex-wrap items-center justify-end gap-1 min-w-0 max-w-[60%]" },
+          h("div", { className: "flex items-center gap-2 shrink-0" },
             currentBranch ? h(Badge, { variant: "outline", className: "text-xs font-mono" },
               h("svg", { width: 12, height: 12, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round", className: "mr-1 inline-block" }, h("path", { d: "M6 3v12" }), h("circle", { cx: "18", cy: "6", r: 3 }), h("circle", { cx: "6", cy: "18", r: 3 }), h("path", { d: "M18 9a9 9 0 0 1-9 9" })),
               currentBranch
@@ -953,27 +791,12 @@
             },
               h("span", { className: "animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75" }),
               h("span", { className: "relative inline-flex rounded-full h-3 w-3 bg-red-500" })
-            ) : null,
-            projectLabels.length > 0 ? h("div", {
-              className: "flex flex-wrap items-center gap-1 min-w-0"
-            }, projectLabels.map(function(label, index) {
-              return h("span", {
-                key: "label-chip-" + index,
-                className: "inline-flex items-center px-1.5 py-0.5 rounded bg-secondary text-secondary-foreground text-[10px] font-medium max-w-[8rem] truncate",
-                title: label
-              }, label);
-            })) : null
+            ) : null
           )
         )
       ),
       h(CardContent, { className: "pt-0 px-3 pb-3" },
         h("div", { className: "space-y-1.5" },
-          h(Button, {
-            size: "sm",
-            variant: "outline",
-            onClick: openLabelsEditor,
-            disabled: labelsEditor.saving
-          }, "Labels"),
           project.path ? h("div", { className: "flex items-center gap-1.5" },
           h("code", {
             className: "text-xs bg-muted text-foreground border border-border px-1.5 py-0.5 rounded cursor-pointer hover:bg-accent hover:text-accent-foreground transition-colors truncate",
@@ -981,7 +804,6 @@
             onClick: copyPath
           }, copied ? "\u2713 Copied!" : project.path)
           ) : null,
-          renderLabelsEditor(),
 
           // Working tree status row — rendered from project.{ahead,behind,is_dirty}
           // so the badges appear immediately on mount with 0 extra API calls.
@@ -1166,7 +988,6 @@
       loading: true,
       error: null,
       searchQuery: "",
-      labelFilter: "",
       sortBy: "lastCommit",
       page: 1,
       pageSize: 21,
@@ -1178,28 +999,6 @@
     var data = state[0];
     var setData = state[1];
 
-    // Label catalogue, shared with the per-card editor via the module-level
-    // GET /labels promise. Reloaded whenever a write bumps catalogueTick.
-    var catalogueState = useState({ list: [], loading: false, error: null });
-    var catalogue = catalogueState[0];
-    var setCatalogue = catalogueState[1];
-
-    function loadLabelCatalogue() {
-      labelCatalogPromise = null;
-      setCatalogue(function(prev) {
-        return { list: prev.list, loading: true, error: null };
-      });
-      getLabelCatalog().then(function(list) {
-        setCatalogue(function(prev) {
-          return { list: list, loading: false, error: null };
-        });
-      }).catch(function(err) {
-        setCatalogue(function(prev) {
-          return { list: prev.list, loading: false, error: (err && err.message) ? err.message : "Failed to load labels" };
-        });
-      });
-    }
-
     var toastState = useState(null);
     var toast = toastState[0];
     var setToast = toastState[1];
@@ -1209,22 +1008,12 @@
       setTimeout(function() { setToast(null); }, 4000);
     }
 
-    // The filter lives in state like the search query, but a label renamed or
-    // deleted from the catalogue falls back to "All labels" instead of
-    // querying a label that no longer exists.
-    var activeLabelFilter = data.labelFilter && catalogue.list.some(function(label) {
-      return label.name === data.labelFilter;
-    }) ? data.labelFilter : "";
-
     // Build the API query string from the current state.
     function buildQueryString() {
       var qs = "page=" + encodeURIComponent(data.page) +
                "&page_size=" + encodeURIComponent(data.pageSize);
       if (data.searchQuery) {
         qs += "&q=" + encodeURIComponent(data.searchQuery);
-      }
-      if (activeLabelFilter) {
-        qs += "&label=" + encodeURIComponent(activeLabelFilter);
       }
       return qs;
     }
@@ -1238,7 +1027,6 @@
           loading: true,
           error: null,
           searchQuery: prev.searchQuery,
-          labelFilter: prev.labelFilter,
           sortBy: prev.sortBy,
           page: prev.page,
           pageSize: prev.pageSize,
@@ -1257,7 +1045,6 @@
               loading: false,
               error: null,
               searchQuery: prev.searchQuery,
-              labelFilter: prev.labelFilter,
               sortBy: prev.sortBy,
               page: response.page || prev.page,
               pageSize: response.page_size || prev.pageSize,
@@ -1277,7 +1064,6 @@
               loading: false,
               error: err.message || "Unknown error",
               searchQuery: prev.searchQuery,
-              labelFilter: prev.labelFilter,
               sortBy: prev.sortBy,
               page: prev.page,
               pageSize: prev.pageSize,
@@ -1290,16 +1076,10 @@
         });
     }
 
-    // Initial load + reload on (page, pageSize, searchQuery, labelFilter) change.
-    // The catalogue is loaded once (and after writes) so the filter has valid
-    // options; the label filter itself is applied in the query string.
+    // Initial load + reload on (page, pageSize, searchQuery) change.
     useEffect(function() {
       loadProjects();
-    }, [data.page, data.pageSize, data.searchQuery, activeLabelFilter, props.reloadTick]);
-
-    useEffect(function() {
-      loadLabelCatalogue();
-    }, [props.catalogueTick]);
+    }, [data.page, data.pageSize, data.searchQuery]);
 
     function handleSearchChange(query) {
       // New search always resets to page 1.
@@ -1320,26 +1100,6 @@
       });
     }
 
-    function handleLabelFilterChange(label) {
-      // A filter change is a new query, like a search change: always page 1.
-      setData(function(prev) {
-        return {
-          projects: prev.projects,
-          loading: prev.loading,
-          error: prev.error,
-          searchQuery: prev.searchQuery,
-          labelFilter: label,
-          sortBy: prev.sortBy,
-          page: 1,
-          pageSize: prev.pageSize,
-          total: prev.total,
-          totalFiltered: prev.totalFiltered,
-          pageCount: prev.pageCount,
-          scannedAt: prev.scannedAt
-        };
-      });
-    }
-
     function handleSortChange(sortBy) {
       setData(function(prev) {
         return {
@@ -1347,7 +1107,6 @@
           loading: prev.loading,
           error: prev.error,
           searchQuery: prev.searchQuery,
-          labelFilter: prev.labelFilter,
           sortBy: sortBy,
           page: prev.page,
           pageSize: prev.pageSize,
@@ -1367,7 +1126,6 @@
           loading: prev.loading,
           error: prev.error,
           searchQuery: prev.searchQuery,
-          labelFilter: prev.labelFilter,
           sortBy: prev.sortBy,
           page: 1,
           pageSize: size,
@@ -1387,7 +1145,6 @@
           loading: prev.loading,
           error: prev.error,
           searchQuery: prev.searchQuery,
-          labelFilter: prev.labelFilter,
           sortBy: prev.sortBy,
           page: page,
           pageSize: prev.pageSize,
@@ -1447,33 +1204,14 @@
 
     // Header for the result count strip. Shows the total filtered
     // count so the user knows how many projects matched their query.
-    var resultsLabel = data.totalFiltered + " project" + (data.totalFiltered === 1 ? "" : "s");
-    if (activeLabelFilter) {
-      resultsLabel += " with label \"" + activeLabelFilter + "\"";
-    }
-    if (data.searchQuery) {
-      resultsLabel += " matching \"" + data.searchQuery + "\"";
-    }
+    var resultsLabel = data.searchQuery
+      ? data.totalFiltered + " match for \"" + data.searchQuery + "\""
+      : data.totalFiltered + " project" + (data.totalFiltered === 1 ? "" : "s");
 
     return h("div", null,
       h("div", { className: "flex items-center gap-3 mb-4 flex-wrap" },
         h("div", { className: "flex-1 min-w-[200px]" },
           h(SearchInput, { value: data.searchQuery, onChange: handleSearchChange })
-        ),
-        h("div", { className: "relative" },
-          h("label", { htmlFor: "pm-label-filter", className: "sr-only" }, "Filter projects by label"),
-          h("select", {
-            id: "pm-label-filter",
-            className: "text-sm border border-border rounded-md px-3 py-1.5 bg-background text-foreground appearance-none pr-8 cursor-pointer hover:bg-accent transition-colors",
-            value: activeLabelFilter,
-            onChange: function(e) { handleLabelFilterChange(e.target.value); }
-          },
-            h("option", { value: "" }, "All labels"),
-            catalogue.loading ? null : catalogue.list.map(function(label) {
-              return h("option", { key: "label-" + label.id, value: label.name }, label.name);
-            })
-          ),
-          h("span", { className: "absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none text-xs" }, "\u25BC")
         ),
         h("div", { className: "relative" },
           h("select", {
@@ -2137,212 +1875,6 @@
     );
   }
 
-  // Label catalogue manager (GET/POST/PATCH/DELETE /labels). Rendered next
-  // to the watched-folders panel; after any write it refreshes the catalogue
-  // and the project list and drops the shared GET /labels promise.
-  function LabelCatalogueManager(props) {
-    var SDK = window.__HERMES_PLUGIN_SDK__;
-    var React = SDK.React;
-    var h = React.createElement;
-    var useState = SDK.hooks.useState;
-    var useEffect = SDK.hooks.useEffect;
-    var Card = SDK.components.Card;
-    var CardHeader = SDK.components.CardHeader;
-    var CardTitle = SDK.components.CardTitle;
-    var CardContent = SDK.components.CardContent;
-    var Button = SDK.components.Button;
-
-    // state.items / loading / error — catalogue list
-    // state.newName / adding — add form
-    // state.renamingId / renameValue / renaming — inline rename
-    // state.deletingId / actionError / toast — feedback
-    var state = useState({
-      items: [],
-      loading: true,
-      error: null,
-      newName: "",
-      adding: false,
-      renamingId: null,
-      renameValue: "",
-      renaming: false,
-      deletingId: null,
-      actionError: null,
-      toast: null
-    });
-    var data = state[0];
-    var setData = state[1];
-
-    // Merge a partial patch into the single state object (ES5, no spread).
-    function patch(changes) {
-      setData(function(prev) {
-        var next = {};
-        for (var key in prev) {
-          if (Object.prototype.hasOwnProperty.call(prev, key)) next[key] = prev[key];
-        }
-        for (var name in changes) {
-          if (Object.prototype.hasOwnProperty.call(changes, name)) next[name] = changes[name];
-        }
-        return next;
-      });
-    }
-
-    function showToast(message, type) {
-      patch({ toast: { message: message, type: type || "info" } });
-      setTimeout(function() { patch({ toast: null }); }, 3500);
-    }
-
-    function load() {
-      patch({ loading: true, error: null });
-      apiFetch("/labels").then(function(response) {
-        var labels = (response && response.labels) ? response.labels : [];
-        patch({ items: labels, loading: false, error: null });
-      }).catch(function(err) {
-        patch({ items: [], loading: false, error: (err && err.message) ? err.message : "Failed to load labels" });
-      });
-    }
-
-    // After any catalogue write: drop the shared GET /labels promise so the
-    // next card editor / list filter reloads fresh, refresh the catalogue and
-    // ask the page to reload the project list.
-    function afterWrite() {
-      labelCatalogPromise = null;
-      load();
-      if (props.onRefresh) props.onRefresh();
-    }
-
-    function handleAdd(event) {
-      event.preventDefault();
-      if (data.adding) return;
-      var name = (data.newName || "").trim();
-      if (!name) {
-        patch({ actionError: "Label name must not be empty." });
-        return;
-      }
-      patch({ adding: true, actionError: null });
-      apiFetch("/labels", { method: "POST", body: JSON.stringify({ name: name }) })
-        .then(function() {
-          patch({ newName: "", adding: false, actionError: null });
-          showToast("Label added", "success");
-          afterWrite();
-        })
-        .catch(function(err) {
-          patch({ adding: false, actionError: (err && err.message) ? err.message : "Failed to add label" });
-        });
-    }
-
-    function startRename(label) {
-      patch({ renamingId: label.id, renameValue: label.name, renaming: false, actionError: null });
-    }
-
-    function cancelRename() {
-      patch({ renamingId: null, renameValue: "", renaming: false });
-    }
-
-    function commitRename(label) {
-      if (data.renamingId !== label.id || data.renaming) return;
-      var name = (data.renameValue || "").trim();
-      if (!name) {
-        patch({ actionError: "Label name must not be empty." });
-        return;
-      }
-      patch({ renaming: true, actionError: null });
-      apiFetch("/labels/" + encodeURIComponent(label.id), { method: "PATCH", body: JSON.stringify({ name: name }) })
-        .then(function() {
-          patch({ renaming: false, renamingId: null, renameValue: "", actionError: null });
-          showToast("Label renamed", "success");
-          afterWrite();
-        })
-        .catch(function(err) {
-          patch({ renaming: false, actionError: (err && err.message) ? err.message : "Failed to rename label" });
-        });
-    }
-
-    function handleDelete(label) {
-      if (data.deletingId === label.id) return;
-      var confirmed = window.confirm('Delete label "' + label.name + '"? It will also be removed from every project.');
-      if (!confirmed) return;
-      patch({ deletingId: label.id, actionError: null });
-      apiFetch("/labels/" + encodeURIComponent(label.id), { method: "DELETE" })
-        .then(function() {
-          patch({ deletingId: null, actionError: null });
-          showToast("Label deleted", "success");
-          afterWrite();
-        })
-        .catch(function(err) {
-          patch({ deletingId: null, actionError: (err && err.message) ? err.message : "Failed to delete label" });
-        });
-    }
-
-    useEffect(function() { load(); }, []);
-
-    return h(Card, { className: "mb-4" },
-      h(CardHeader, { className: "pb-2 pt-3 px-4" },
-        h("div", { className: "flex items-center justify-between gap-2" },
-          h(CardTitle, { className: "text-base font-semibold" }, "Labels"),
-          h(Button, { size: "sm", onClick: load, disabled: data.loading }, data.loading ? "Loading..." : "Refresh")
-        )
-      ),
-      h(CardContent, { className: "px-4 pb-3 pt-0" },
-        data.loading ? h("div", { className: "text-sm text-muted-foreground py-2" }, "Loading labels...") :
-        data.error ? h("div", { className: "text-sm text-destructive py-2" }, data.error) :
-        h("div", { className: "space-y-3" },
-          h("form", { className: "flex items-center gap-2", onSubmit: handleAdd },
-            h("input", {
-              type: "text",
-              value: data.newName,
-              placeholder: "New label name",
-              "aria-label": "New label name",
-              disabled: data.adding,
-              onChange: function(e) { patch({ newName: e.target.value, actionError: null }); },
-              className: "flex-1 min-w-0 text-sm border border-border rounded-md px-2.5 py-1 bg-background text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
-            }),
-            h(Button, { type: "submit", size: "sm", disabled: data.adding || !(data.newName || "").trim() }, data.adding ? "Adding..." : "Add")
-          ),
-          data.actionError ? h("p", { className: "text-sm text-destructive", role: "alert" }, data.actionError) : null,
-          data.items.length === 0 ? h("div", { className: "text-sm text-muted-foreground" }, "No labels yet. Add one above.") :
-          h("ul", { className: "divide-y divide-border" },
-            data.items.map(function(label) {
-              if (data.renamingId === label.id) {
-                return h("li", { key: "row-" + label.id, className: "flex items-center gap-2 py-2" },
-                  h("input", {
-                    type: "text",
-                    value: data.renameValue,
-                    disabled: data.renaming,
-                    autoFocus: true,
-                    "aria-label": "Rename label",
-                    onChange: function(e) { patch({ renameValue: e.target.value }); },
-                    onKeyDown: function(e) {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        commitRename(label);
-                      } else if (e.key === "Escape") {
-                        e.preventDefault();
-                        cancelRename();
-                      }
-                    },
-                    className: "flex-1 min-w-0 text-xs bg-background border border-border rounded px-1.5 py-0.5 focus:outline-none focus:ring-1 focus:ring-ring"
-                  }),
-                  h(Button, { type: "button", size: "sm", disabled: data.renaming }, data.renaming ? "Saving..." : "Save"),
-                  h(Button, { type: "button", size: "sm", variant: "outline", onClick: cancelRename, disabled: data.renaming }, "Cancel")
-                );
-              }
-              return h("li", { key: "row-" + label.id, className: "flex items-center gap-2 py-2" },
-                h("span", { className: "flex-1 min-w-0 truncate text-sm" }, label.name),
-                h(Button, { type: "button", size: "sm", variant: "outline", onClick: function() { startRename(label); } }, "Rename"),
-                h(Button, { type: "button", size: "sm", variant: "outline", onClick: function() { handleDelete(label); }, disabled: data.deletingId === label.id }, data.deletingId === label.id ? "Deleting..." : "Delete")
-              );
-            })
-          ),
-          data.toast ? h(Toast, {
-            message: data.toast.message,
-            type: data.toast.type,
-            onClose: function() { patch({ toast: null }); }
-          }) : null
-        )
-      )
-    );
-  }
-
   function WorktreeManager(props) {
     var SDK = window.__HERMES_PLUGIN_SDK__;
     var React = SDK.React;
@@ -2874,32 +2406,18 @@
     var refreshTick = refreshState[0];
     var setRefreshTick = refreshState[1];
 
-    // Catalogue reload counter: after a label write ProjectList re-reads the
-    // catalogue so the filter select lists the new/renamed label.
-    var catalogueState = useState(0);
-    var catalogueTick = catalogueState[0];
-    var setCatalogueTick = catalogueState[1];
-
     // The worktree + branch UI is now rendered per-project inside ProjectCard
     // (so the user can edit worktrees for every project on the page, not just
     // one). The two top-level blocks were removed in this revision — see
     // ProjectCard's WorktreeManager/BranchPicker invocation block.
 
-    function onLabelWrite() {
-      setRefreshTick(refreshTick + 1);
-      setCatalogueTick(catalogueTick + 1);
-    }
-
     return h("div", { className: "p-4 max-w-7xl mx-auto" },
       h("h1", { className: "text-2xl font-bold mb-4" }, "Project Manager"),
-      h("div", { className: "grid grid-cols-1 gap-4 lg:grid-cols-2" },
-        h(WatchedFolders, {
-          key: "watched-folders-" + refreshTick,
-          onChange: function() { setRefreshTick(refreshTick + 1); }
-        }),
-        h(LabelCatalogueManager, { onRefresh: onLabelWrite })
-      ),
-      h(ProjectList, { key: "project-list", reloadTick: refreshTick, catalogueTick: catalogueTick })
+      h(WatchedFolders, {
+        key: "watched-folders-" + refreshTick,
+        onChange: function() { setRefreshTick(refreshTick + 1); }
+      }),
+      h(ProjectList, { key: "project-list-" + refreshTick })
     );
   }
 
