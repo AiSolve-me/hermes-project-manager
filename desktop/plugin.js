@@ -172,8 +172,12 @@ async function openInBrowser(url) {
 
 const proj = name => `/projects/${encodeURIComponent(name)}`
 
-const fetchProjects = (page = 1, pageSize = 21, query = '') =>
-  door()(`/projects?page=${page}&page_size=${pageSize}${query ? `&q=${encodeURIComponent(query)}` : ''}`)
+const fetchProjects = (page = 1, pageSize = 21, query = '', label = '') =>
+  door()(
+    `/projects?page=${page}&page_size=${pageSize}` +
+      (query ? `&q=${encodeURIComponent(query)}` : '') +
+      (label ? `&label=${encodeURIComponent(label)}` : '')
+  )
 
 const refreshProjects = () => door()('/projects/refresh', { method: 'POST' })
 
@@ -192,6 +196,15 @@ const fetchLabels = () => door()('/labels')
  */
 const setProjectLabels = (name, ids) =>
   door()(`${proj(name)}/labels`, { method: 'PUT', body: { label_ids: ids } })
+
+/** POST /labels with {name} -> LabelItem; 400 carries a detail. */
+const createLabel = name => door()('/labels', { method: 'POST', body: { name } })
+
+/** PATCH /labels/{id} with {name} -> LabelItem; 404 when the id is unknown. */
+const renameLabel = (id, name) => door()(`/labels/${id}`, { method: 'PATCH', body: { name } })
+
+/** DELETE /labels/{id} -> {deleted: true}; 404 when the id is unknown. */
+const deleteLabel = id => door()(`/labels/${id}`, { method: 'DELETE' })
 
 const fetchGitStatus = name => door()(`${proj(name)}/git-status`)
 
@@ -1376,7 +1389,9 @@ const PAGE_SIZE = 21
 // invalidates that root after every mutation, and the list's dirty/ahead
 // badges are read from the same /projects payload the panel busts. A list
 // keyed outside that root keeps painting pre-mutation badges.
-const projectsKey = (query, page) => [...PM_QUERY_ROOT, 'projects', query, page]
+// The label filter is part of the key too: pages are cached per filter, so
+// switching labels never paints the previous filter's rows.
+const projectsKey = (query, page, label = '') => [...PM_QUERY_ROOT, 'projects', query, label, page]
 
 /** Debounce the search box so a keystroke storm is one request, not twelve. */
 function useDebounced(value, delay = 300) {
@@ -1731,6 +1746,221 @@ function WatchFolders({ client }) {
           )
         : null
     )
+  )
+}
+
+/**
+ * The label catalogue editor: list, add (POST /labels), rename (PATCH) and
+ * delete (DELETE behind a confirm). Every write reloads the catalogue and
+ * invalidates the project list, so the chips, the filter select and the list
+ * all agree. Deletion is a confirm, not a window prompt: the Electron renderer
+ * has no window.confirm, and one label can sit on many projects.
+ */
+function LabelsPanel({ client, catalog, loading, error, onCatalogChange }) {
+  const [name, setName] = useState('')
+  const [adding, setAdding] = useState(false)
+  const [actionError, setActionError] = useState(null)
+  // Inline rename: {id, value, saving}. Clicking a name opens the input.
+  const [editing, setEditing] = useState(null)
+  // The label waiting for its ConfirmDialog.
+  const [deleting, setDeleting] = useState(null)
+
+  // One path for a reload: the catalogue (cards + this list) and the list
+  // query (so a filter on a just-changed label is not stale).
+  const reload = async () => {
+    const res = await fetchLabels()
+    onCatalogChange(res?.labels ?? [])
+    await client.invalidateQueries({ queryKey: [...PM_QUERY_ROOT, 'projects'] })
+  }
+
+  const submit = async () => {
+    const trimmed = name.trim()
+    if (!trimmed || adding) return
+    setAdding(true)
+    setActionError(null)
+    try {
+      await createLabel(trimmed)
+      setName('')
+      await reload()
+    } catch (err) {
+      setActionError(errorText(err))
+    } finally {
+      setAdding(false)
+    }
+  }
+
+  const saveRename = async entry => {
+    const trimmed = editing?.value?.trim() ?? ''
+    if (!trimmed || trimmed === entry.name) {
+      setEditing(null)
+      return
+    }
+    setEditing(prev => (prev ? { ...prev, saving: true } : prev))
+    setActionError(null)
+    try {
+      await renameLabel(entry.id, trimmed)
+      setEditing(null)
+      await reload()
+    } catch (err) {
+      setEditing(prev => (prev ? { ...prev, saving: false } : prev))
+      setActionError(errorText(err))
+    }
+  }
+
+  const confirmDelete = async label => {
+    setDeleting(null)
+    setActionError(null)
+    try {
+      await deleteLabel(label.id)
+      await reload()
+    } catch (err) {
+      setActionError(errorText(err))
+    }
+  }
+
+  const fieldClass =
+    'min-w-0 rounded border border-[var(--ui-stroke-secondary)] bg-transparent px-2 py-1 text-sm outline-none focus:border-[var(--ui-stroke-focus)]'
+
+  return createElement(
+    'section',
+    {
+      className: 'rounded-[6px] border border-[var(--ui-stroke-secondary)] p-3',
+      'aria-label': 'Labels',
+      'data-label-section': 'list'
+    },
+    createElement('h2', { className: 'mb-2 text-sm font-medium' }, 'Labels'),
+    error ? createElement('p', { role: 'alert', className: 'mb-2 text-xs text-destructive' }, `Labels: ${error}`) : null,
+    actionError ? createElement('p', { role: 'alert', className: 'mb-2 text-xs text-destructive' }, actionError) : null,
+    loading
+      ? createElement('div', { className: 'text-sm text-muted-foreground' }, 'Loading labels…')
+      : catalog.length === 0
+        ? createElement('p', { className: 'mb-2 text-xs text-muted-foreground' }, 'No labels yet. Add one to start tagging projects.')
+        : createElement(
+            'ul',
+            { className: 'mb-2 space-y-1' },
+            catalog.map(label => {
+              const isEditing = editing?.id === label.id
+              return createElement(
+                'li',
+                { key: String(label.id), className: 'flex items-center gap-2 text-xs' },
+                isEditing
+                  ? createElement(
+                      'span',
+                      { className: 'flex min-w-0 flex-1 items-center gap-1' },
+                      createElement('input', {
+                        type: 'text',
+                        autoComplete: 'off',
+                        autoFocus: true,
+                        disabled: editing.saving,
+                        value: editing.value,
+                        'aria-label': `Rename label ${label.name}`,
+                        className: `${fieldClass} px-1.5 py-0.5 text-xs`,
+                        onChange: event => setEditing({ ...editing, value: event.target.value }),
+                        onKeyDown: event => {
+                          if (event.key === 'Enter') {
+                            event.preventDefault()
+                            saveRename(label)
+                          }
+                          if (event.key === 'Escape') {
+                            event.preventDefault()
+                            setEditing(null)
+                          }
+                        },
+                        // Clicking another control must not save behind the user's
+                        // back; the buttons below stop the blur instead.
+                        onBlur: () => saveRename(label)
+                      }),
+                      createElement(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'shrink-0 rounded border border-[var(--ui-stroke-secondary)] px-2 py-0.5 hover:bg-accent/10 disabled:opacity-50',
+                          disabled: editing.saving,
+                          onMouseDown: event => event.preventDefault(),
+                          onClick: () => saveRename(label)
+                        },
+                        editing.saving ? 'Saving…' : 'Save'
+                      ),
+                      createElement(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'shrink-0 rounded border border-[var(--ui-stroke-secondary)] px-2 py-0.5 hover:bg-accent/10',
+                          disabled: editing.saving,
+                          onMouseDown: event => event.preventDefault(),
+                          onClick: () => setEditing(null)
+                        },
+                        'Cancel'
+                      )
+                    )
+                  : createElement(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'min-w-0 flex-1 truncate rounded border border-transparent px-1.5 py-0.5 text-left text-xs text-muted-foreground hover:border-[var(--ui-stroke-secondary)] hover:bg-accent/10',
+                        onClick: () => setEditing({ id: label.id, value: label.name, saving: false }),
+                        title: `Rename ${label.name}`,
+                        'aria-label': `Rename label ${label.name}`
+                      },
+                      label.name
+                    ),
+                createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'shrink-0 rounded border border-[var(--ui-stroke-secondary)] px-2 py-0.5 hover:bg-accent/10',
+                    onClick: () => {
+                      setEditing(null)
+                      setDeleting(label)
+                    }
+                  },
+                  'Delete'
+                )
+              )
+            })
+          ),
+    createElement(
+      'div',
+      { className: 'flex flex-wrap items-center gap-1.5' },
+      createElement('input', {
+        type: 'text',
+        value: name,
+        placeholder: 'New label',
+        'aria-label': 'New label name',
+        className: `${fieldClass} flex-1`,
+        onChange: event => setName(event.target.value),
+        onKeyDown: event => {
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            submit()
+          }
+        }
+      }),
+      createElement(
+        'button',
+        {
+          type: 'button',
+          className: 'shrink-0 rounded border border-[var(--ui-stroke-secondary)] px-2 py-1 text-sm hover:bg-accent/10 disabled:opacity-50',
+          disabled: adding || !name.trim(),
+          onClick: submit
+        },
+        adding ? 'Adding…' : 'Add'
+      )
+    ),
+    createElement(ConfirmDialog, {
+      cancelLabel: 'Cancel',
+      confirmLabel: 'Delete',
+      description: deleting ? `“${deleting.name}” is removed from the catalogue and from every project that uses it.` : '',
+      destructive: true,
+      onClose: () => setDeleting(null),
+      onConfirm: () => {
+        const target = deleting
+        setDeleting(null)
+        if (target) confirmDelete(target)
+      },
+      open: !!deleting,
+      title: 'Delete label?'
+    })
   )
 }
 
@@ -2120,6 +2350,10 @@ function ProjectsPage() {
   const [commitMessage, setCommitMessage] = useState('')
   // Watch folders + the bulk pull.
   const [watchOpen, setWatchOpen] = usePersistentState('watchOpen', false)
+  // The label catalogue manager, kept in its own section next to the
+  // watch-folder panel so the two long lists never compete for the same
+  // space in the list's flow.
+  const [labelsOpen, setLabelsOpen] = usePersistentState('labelsOpen', true)
   const [pullingAll, setPullingAll] = useState(false)
   const [notice, setNotice] = useState(null)
   // The label catalogue is fetched once per page and shared by every card's
@@ -2127,17 +2361,27 @@ function ProjectsPage() {
   // work, only label editing is unavailable.
   const [labelCatalog, setLabelCatalog] = useState([])
   const [labelError, setLabelError] = useState(null)
+  // The label filter is kept like the search: it is part of the query key, so
+  // pages are cached per label and switching never reads a previous filter's
+  // rows. It resets the page for the same reason a new search does.
+  const [labelFilter, setLabelFilter] = useState('')
+  const [labelLoading, setLabelLoading] = useState(true)
 
   useEffect(() => {
     let live = true
+    setLabelLoading(true)
     fetchLabels().then(
       res => {
         if (!live) return
         setLabelCatalog(res?.labels ?? [])
         setLabelError(null)
+        setLabelLoading(false)
       },
       err => {
-        if (live) setLabelError(errorText(err))
+        if (live) {
+          setLabelError(errorText(err))
+          setLabelLoading(false)
+        }
       }
     )
     return () => {
@@ -2148,15 +2392,24 @@ function ProjectsPage() {
   const query = useDebounced(search)
   const client = useQueryClient()
 
-  // A new search invalidates the current page number — page 4 of a term
-  // with two hits is an empty list, not an error.
+  // A new search or a new label invalidates the current page number — page 4
+  // of a term with two hits is an empty list, not an error.
   useEffect(() => {
     setPage(1)
-  }, [query])
+  }, [query, labelFilter])
+
+  // A label the catalogue no longer holds (deleted in the manager) must not
+  // leave the filter parked on an empty page.
+  useEffect(() => {
+    if (!labelLoading && labelFilter && !labelCatalog.some(label => label.name === labelFilter)) {
+      setLabelFilter('')
+      setPage(1)
+    }
+  }, [labelCatalog, labelFilter, labelLoading])
 
   const { data, isPending, error } = useQuery({
-    queryKey: projectsKey(query, page),
-    queryFn: () => fetchProjects(page, PAGE_SIZE, query),
+    queryKey: projectsKey(query, page, labelFilter),
+    queryFn: () => fetchProjects(page, PAGE_SIZE, query, labelFilter),
     refetchInterval: 30_000
   })
 
@@ -2353,7 +2606,7 @@ function ProjectsPage() {
   // A saved set goes straight into the list cache, so the card's chips update
   // without a refetch and without touching the other pages' data.
   const onLabelsSaved = (name, savedLabels) => {
-    client.setQueryData(projectsKey(query, page), old =>
+    client.setQueryData(projectsKey(query, page, labelFilter), old =>
       old
         ? {
             ...old,
@@ -2392,6 +2645,20 @@ function ProjectsPage() {
         })
       ),
       createElement(
+        'select',
+        {
+          value: labelFilter,
+          onChange: event => setLabelFilter(event.target.value),
+          'aria-label': 'Filter projects by label',
+          className:
+            'h-8 shrink-0 max-w-[11rem] rounded-[6px] border border-[var(--ui-stroke-secondary)] bg-background px-2 text-sm outline-none focus:border-[var(--ui-stroke-focus)]'
+        },
+        createElement('option', { value: '' }, 'All labels'),
+        ...labelCatalog.map(label =>
+          createElement('option', { key: label.id, value: label.name }, label.name)
+        )
+      ),
+      createElement(
         'button',
         {
           type: 'button',
@@ -2419,6 +2686,17 @@ function ProjectsPage() {
         'button',
         {
           type: 'button',
+          onClick: () => setLabelsOpen(open => !open),
+          'aria-expanded': labelsOpen,
+          className:
+            'h-8 shrink-0 rounded-[6px] border border-[var(--ui-stroke-secondary)] px-3 text-sm hover:bg-accent/10'
+        },
+        'Labels…'
+      ),
+      createElement(
+        'button',
+        {
+          type: 'button',
           onClick: onPullAll,
           disabled: pullingAll,
           className: cn(
@@ -2431,6 +2709,18 @@ function ProjectsPage() {
     ),
 
     watchOpen ? createElement(WatchFolders, { client }) : null,
+    labelsOpen
+      ? createElement(LabelsPanel, {
+          client,
+          catalog: labelCatalog,
+          loading: labelLoading,
+          error: labelError,
+          onCatalogChange: res => {
+            setLabelCatalog(res)
+            setLabelError(null)
+          }
+        })
+      : null,
 
     notice
       ? createElement(
@@ -2522,7 +2812,11 @@ function ProjectsPage() {
       : null,
 
     !isPending && !error && projects.length === 0
-      ? createElement('div', { className: 'p-4 text-sm text-muted-foreground' }, 'No projects match this search.')
+      ? createElement(
+          'div',
+          { className: 'p-4 text-sm text-muted-foreground' },
+          `No projects match${query ? ` “${query}”` : ''}${labelFilter ? `${query ? ' and' : ''} the “${labelFilter}” label` : ''}`
+        )
       : null,
 
     projects.length
@@ -2563,7 +2857,7 @@ function ProjectsPage() {
     createElement(
       'div',
       { className: 'mt-auto flex items-center justify-between pt-2 text-xs text-muted-foreground' },
-      createElement('span', null, `${total} project${total === 1 ? '' : 's'}${query ? ` matching “${query}”` : ''}`),
+      createElement('span', null, `${total} project${total === 1 ? '' : 's'}${query ? ` matching “${query}”` : ''}${labelFilter ? ` with label “${labelFilter}”` : ''}`),
       createElement(
         'div',
         { className: 'flex items-center gap-1' },
