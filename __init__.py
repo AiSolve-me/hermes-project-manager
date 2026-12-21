@@ -46,7 +46,9 @@ from cache import cache  # noqa: F401  (popped above so we load our own)
 from db import (  # noqa: E402
     get_db_pool,
     get_enabled_watch_paths,
+    get_labels_for_paths,
     get_latest_scan,
+    get_paths_with_label,
     init_db,
     list_latest_scans_paginated,
     record_scan,
@@ -110,7 +112,11 @@ LIST_PROJECTS = {
             "search": {
                 "type": "string",
                 "description": "Optional substring filter on project name or path.",
-            }
+            },
+            "label": {
+                "type": "string",
+                "description": "Only projects carrying this label, e.g. aktív",
+            },
         },
         "required": [],
     },
@@ -320,6 +326,19 @@ def _project_rows(search: str = "") -> List[dict]:
     return rows
 
 
+def _fill_project_labels(rows: List[dict], projects: List[ProjectItem]) -> None:
+    """Attach label names to *projects* with a single bulk lookup by path.
+
+    ``get_labels_for_paths`` returns paths without labels as absent keys, so
+    those projects get an empty list rather than a missing field.
+    """
+    if not rows:
+        return
+    labels_by_path = get_labels_for_paths([row["path"] for row in rows])
+    for item in projects:
+        item.labels = labels_by_path.get(item.path, [])
+
+
 def _lookup_path(name: str) -> Optional[str]:
     """Resolve *name* to a repo path the way ``_handle_project_lookup`` does."""
     row = get_latest_scan(project_name=name)
@@ -361,11 +380,17 @@ def _last_scanned_at() -> Optional[str]:
 
 
 def list_projects(args: Dict[str, Any], **kwargs) -> str:
-    """All tracked projects, optionally filtered by a name/path substring."""
+    """All tracked projects, optionally filtered by name/path substring or label."""
     search = (args.get("search") or "").strip()
+    label = (args.get("label") or "").strip()
     try:
         rows = _project_rows(search)
+        if label:
+            # Path filter, not a name filter: labels are keyed by absolute path.
+            labelled_paths = set(get_paths_with_label(label))
+            rows = [row for row in rows if row["path"] in labelled_paths]
         projects = [_db_row_to_project_item(row) for row in rows]
+        _fill_project_labels(rows, projects)
         _annotate_docker(projects)
         response = ProjectListResponse(
             projects=projects,
@@ -393,6 +418,7 @@ def get_project(args: Dict[str, Any], **kwargs) -> str:
         if not row:
             return _err(f"Project '{name}' not found")
         item = _db_row_to_project_item(row)
+        _fill_project_labels([row], [item])
         _annotate_docker([item])
         return json.dumps(
             {
