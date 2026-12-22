@@ -42,7 +42,9 @@ for _args in (
     subprocess.run(["git", "-C", _REPO, *_args], check=True, capture_output=True)
 
 # Drop stale modules so we load OUR versions, not someone else's.
-for mod_name in ("db", "models", "git_scanner", "cache", "plugin_api"):
+for mod_name in (
+    "db", "models", "git_scanner", "cache", "plugin_api", "project_manager_server",
+):
     sys.modules.pop(mod_name, None)
 
 from fastapi.testclient import TestClient  # noqa: E402

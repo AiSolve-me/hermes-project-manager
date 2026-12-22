@@ -393,7 +393,7 @@ const results = []
 
 // The page loads its label catalogue on mount; the per-file scenarios only
 // care about the calls a click causes.
-const opCalls = () => restLog.filter(call => call.path !== '/labels')
+const opCalls = () => restLog.filter(call => !(call.method === 'GET' && call.path === '/labels'))
 
 async function scenario(name, fn) {
   calls.length = 0
