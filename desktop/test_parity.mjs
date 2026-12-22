@@ -106,6 +106,24 @@ export const Badge = props => {
   return createElement('span', rest)
 }
 
+export const PROFILE_SWATCHES = ['hsl(0 68% 58%)', 'hsl(180 68% 58%)']
+
+export const ColorSwatches = ({ swatches, value, onChange, clearLabel }) =>
+  createElement(
+    'div',
+    null,
+    swatches.map(swatch =>
+      createElement('button', {
+        key: swatch,
+        type: 'button',
+        'aria-label': swatch,
+        'data-active': swatch === value ? 'true' : 'false',
+        onClick: () => onChange(swatch)
+      })
+    ),
+    createElement('button', { type: 'button', onClick: () => onChange(null) }, clearLabel)
+  )
+
 export const Codicon = props => {
   const { name, size, spinning, style, ...rest } = props
 
@@ -192,6 +210,13 @@ export const useQueryClient = () => G.client
 // The harness records every call so a test can assert the cwd that was sent.
 export const host = {
   request: async (method, params) => {
+    // Hermes' own project list; logged apart so chat scenarios see only their calls.
+    if (method.startsWith('projects.')) {
+      G.nativeCalls.push({ method, params })
+      if (method === 'projects.list') return { projects: G.nativeProjects }
+      if (G.nativeReject) throw new Error(G.nativeReject)
+      return { project: {} }
+    }
     const log = (G.hostCalls = G.hostCalls || [])
     log.push({ method: method, params: params })
     if (method === 'session.create') {
@@ -201,6 +226,10 @@ export const host = {
       return { stored_session_id: 'stored-test' }
     }
     return {}
+  },
+  onEvent: (type, listener) => {
+    G.eventHandlers[type] = listener
+    return () => delete G.eventHandlers[type]
   },
   openSession: async id => {
     const log = (G.hostCalls = G.hostCalls || [])
@@ -463,7 +492,7 @@ function responder(path, opts) {
 // globalThis.__SDK__ is wired BEFORE the import: the plugin imports
 // '@hermes/plugin-sdk' while it is evaluated, and the stub captures the
 // globals at ITS evaluation time.
-globalThis.__SDK__ = { client, queries }
+globalThis.__SDK__ = { client, queries, nativeCalls: [], nativeProjects: [], eventHandlers: {} }
 // The same object the SDK stub closes over, so a scenario can read the calls
 // the plugin made to the gateway door.
 const G = globalThis.__SDK__
@@ -621,6 +650,9 @@ async function scenario(name, fn) {
   externalCalls.length = 0
   G.hostCalls = []
   G.hostReject = null
+  G.nativeCalls = []
+  G.nativeProjects = []
+  G.nativeReject = null
   G.openExternalFails = false
 
   try {
@@ -640,7 +672,7 @@ await scenario('A: the Push button exists only on a card that is ahead', async (
 
   assert.ok(ahead, 'the ahead card has no Push button')
   assert.equal(ahead.disabled, false, 'the Push button is disabled on an ahead card')
-  assert.equal(byLabel('Push alpha'), null, 'a card with ahead:0 still offers Push')
+  assert.ok(!byLabel('Push alpha'), 'a card with ahead:0 still offers Push')
   assert.ok(text().includes('↑3'), 'the ahead badge is missing')
 })
 
@@ -672,11 +704,11 @@ await scenario('B: the card Fetch button posts /projects/<name>/git/fetch', asyn
 await scenario('B: a card action does not toggle the card selection', async () => {
   await mount()
 
-  assert.equal(container.querySelector('[data-detail]'), null, 'a card is selected before the click')
+  assert.ok(!container.querySelector('[data-detail]'), 'a card is selected before the click')
   await click(byLabel('Fetch alpha'))
 
-  assert.equal(container.querySelector('[data-detail]'), null, 'the action click selected the card')
-  assert.equal(container.querySelector('[aria-expanded="true"]'), null, 'the action click expanded a card')
+  assert.ok(!container.querySelector('[data-detail]'), 'the action click selected the card')
+  assert.ok(!container.querySelector('[data-project][aria-expanded="true"]'), 'the action click expanded a card')
 })
 
 // C. success:false is surfaced; a clean run that wrote to stderr is not.
@@ -691,9 +723,8 @@ await scenario('C: a clean fetch that wrote progress to stderr shows no error', 
   await selectProject('beta')
   await click(byLabel('Fetch beta'))
 
-  assert.equal(
-    container.querySelector('[role="alert"]'),
-    null,
+  assert.ok(
+    !container.querySelector('[role="alert"]'),
     `a clean run was reported as an error: ${text().slice(0, 300)}`
   )
   assert.ok(!text().includes('To github.com'), 'git progress leaked into the UI as an error')
@@ -1032,7 +1063,7 @@ await scenario('J: a dirty checkout asks first, then stash and force are explici
   assert.ok(select, 'the branch picker is missing')
 
   await choose(select, 'wt-feature')
-  assert.equal(container.querySelector('[data-dirty-choice]'), null, 'the choice appeared before the refusal')
+  assert.ok(!container.querySelector('[data-dirty-choice]'), 'the choice appeared before the refusal')
 
   await click(byText('Checkout'))
 
@@ -1179,13 +1210,13 @@ await scenario('K: the branch chip opens that branch on the remote', async () =>
 await scenario('K: clicking the project name does not select the card', async () => {
   await mount()
 
-  assert.equal(container.querySelector('[data-detail]'), null, 'a card is selected before the click')
+  assert.ok(!container.querySelector('[data-detail]'), 'a card is selected before the click')
   await click(remoteLink('alpha'))
 
   // The card row is a role=button that selects the project. The name is a
   // link INSIDE it, so the click must not bubble into a selection.
-  assert.equal(container.querySelector('[aria-expanded="true"]'), null, 'the name click expanded a card')
-  assert.equal(container.querySelector('[data-detail]'), null, 'the name click selected the card')
+  assert.ok(!container.querySelector('[data-project][aria-expanded="true"]'), 'the name click expanded a card')
+  assert.ok(!container.querySelector('[data-detail]'), 'the name click selected the card')
   assert.deepEqual(externalCalls, ['https://github.com/tiboo00/alpha'], 'the name did not open the repository')
 })
 
@@ -1221,9 +1252,8 @@ await scenario('K: a shell that cannot open the URL says so on the card', async 
     error.textContent.includes('Could not open the repository'),
     `the card does not say what failed: ${error.textContent}`
   )
-  assert.equal(
-    cardOf('beta').querySelector('[data-card-error]'),
-    null,
+  assert.ok(
+    !cardOf('beta').querySelector('[data-card-error]'),
     'the failure leaked onto another card'
   )
 })
@@ -1282,7 +1312,7 @@ await scenario('M: the Folders panel stays open across a remount', async () => {
   assert.ok(container.querySelector('[aria-label="Watched folders"]'), 'Folders did not stay open after remount')
   await click(byText('Folders…'))
   await mount({ keepUiState: true })
-  assert.equal(container.querySelector('[aria-label="Watched folders"]'), null, 'Folders did not stay closed after remount')
+  assert.ok(!container.querySelector('[aria-label="Watched folders"]'), 'Folders did not stay closed after remount')
 })
 
 await scenario('M: card actions wrap instead of overflowing', async () => {
@@ -1306,9 +1336,8 @@ await scenario('L: a refused session create lands on the card that asked for it'
     error.textContent.includes('the gateway refused the session'),
     `the refusal message is missing: ${error.textContent}`
   )
-  assert.equal(
-    cardOf('alpha').querySelector('[data-card-error]'),
-    null,
+  assert.ok(
+    !cardOf('alpha').querySelector('[data-card-error]'),
     'the refusal leaked onto another card'
   )
   assert.equal(
@@ -1344,6 +1373,76 @@ await scenario('L: a project with no known folder cannot start a session', async
   await click(chat)
 
   assert.deepEqual(G.hostCalls, [], 'a session was started for a project with no folder')
+})
+
+// ── N. Hermes' own projects: name, icon and colour, both directions ─────────
+const NATIVE_ALPHA = {
+  id: 'p_alpha', slug: 'alpha', name: 'Alpha Shop', icon: 'rocket', color: 'hsl(180 68% 58%)',
+  archived: false, primary_path: '/repos/alpha/', folders: [{ path: '/repos/alpha', is_primary: true }]
+}
+const nativeWrites = () => G.nativeCalls.filter(call => call.method !== 'projects.list')
+
+await scenario('N: a card shows the name, icon and colour of its Hermes project', async () => {
+  G.nativeProjects = [{ ...NATIVE_ALPHA, id: 'p_old', name: 'Old', color: 'red', archived: true }, NATIVE_ALPHA]
+  await mount()
+
+  const alpha = cardOf('alpha')
+  assert.equal(alpha.querySelector('[data-native-icon]')?.getAttribute('data-native-icon'), 'rocket')
+  assert.equal(alpha.querySelector('[data-native-name]')?.textContent, 'Alpha Shop', 'the live project must beat the archived one')
+  assert.match(alpha.getAttribute('style') ?? '', /border-left: 3px solid/)
+  assert.ok(!cardOf('beta').querySelector('[data-native-icon]'), 'a folder without a Hermes project got an icon')
+})
+
+await scenario('N: an icon the font cannot draw falls back to the default', async () => {
+  G.nativeProjects = [{ ...NATIVE_ALPHA, icon: '🚀' }]
+  await mount()
+  assert.equal(cardOf('alpha').querySelector('[data-native-icon]').getAttribute('data-native-icon'), 'folder-library')
+})
+
+await scenario('N: a pick updates the existing Hermes project, and clearing sends an empty string', async () => {
+  G.nativeProjects = [NATIVE_ALPHA]
+  await mount()
+  await click(byText('Color & icon', cardOf('alpha')))
+  await click(cardOf('alpha').querySelector('[aria-label="hsl(0 68% 58%)"]'))
+  await click(cardOf('alpha').querySelector('[aria-label="Icon rocket"]'))
+  await click(byText('No color', cardOf('alpha')))
+
+  assert.deepEqual(nativeWrites(), [
+    { method: 'projects.update', params: { id: 'p_alpha', color: 'hsl(0 68% 58%)' } },
+    { method: 'projects.update', params: { id: 'p_alpha', icon: '' } },
+    { method: 'projects.update', params: { id: 'p_alpha', color: '' } }
+  ])
+  assert.ok(client.invalidations.some(key => key?.[1] === 'native-projects'), 'the Hermes list was not refetched')
+  assert.ok(!container.querySelector('[data-detail]'), 'a pick selected the card')
+})
+
+await scenario('N: the first pick creates the Hermes project; clearing nothing creates none', async () => {
+  await mount()
+  await click(byText('Color & icon', cardOf('beta')))
+  await click(byText('No color', cardOf('beta')))
+  assert.deepEqual(nativeWrites(), [], 'clearing created an empty project')
+
+  await click(cardOf('beta').querySelector('[aria-label="Icon beaker"]'))
+  assert.deepEqual(nativeWrites(), [
+    { method: 'projects.create', params: { name: 'beta', folders: ['/repos/beta'], icon: 'beaker' } }
+  ])
+})
+
+await scenario('N: a refused save shows its reason in the picker', async () => {
+  G.nativeProjects = [NATIVE_ALPHA]
+  G.nativeReject = 'no such project'
+  await mount()
+  await click(byText('Color & icon', cardOf('alpha')))
+  await click(cardOf('alpha').querySelector('[aria-label="Icon bug"]'))
+  assert.match(cardOf('alpha').querySelector('[role="alert"]')?.textContent ?? '', /no such project/)
+})
+
+await scenario('N: a change made in the sidebar refreshes the Hermes list', async () => {
+  await mount()
+  client.invalidations.length = 0
+  assert.equal(typeof G.eventHandlers['projects.changed'], 'function', 'the page does not listen for projects.changed')
+  G.eventHandlers['projects.changed']({ type: 'projects.changed' })
+  assert.deepEqual(client.invalidations, [['pm', 'native-projects']])
 })
 
 // ── report ──────────────────────────────────────────────────────────────────

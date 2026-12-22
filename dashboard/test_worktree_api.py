@@ -31,13 +31,20 @@ sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE.parent))  # for `project_manager_server`
 
 # Drop stale modules so we load OUR versions, not someone else's.
-for _mod in ("db", "models", "git_scanner", "cache", "plugin_api", "worktrees"):
+for _mod in (
+    "db", "models", "git_scanner", "cache", "plugin_api", "worktrees",
+    "project_manager_server",
+):
     sys.modules.pop(_mod, None)
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from project_manager_server import create_app  # noqa: E402
+from project_manager_server import _API_TOKEN, create_app  # noqa: E402
 import worktrees  # noqa: E402  — module under test
+
+# The routes are per project; the resolver is patched, so any name will do.
+PROJECT = "dash"
+BASE = f"/projects/{PROJECT}/worktrees"
 
 
 # ---------------------------------------------------------------------------
@@ -81,10 +88,10 @@ def dashboard_repo(tmp_path, monkeypatch):
     _git("worktree", "add", "-b", "agent/feat", str(wt), cwd=repo)
 
     # Make the module under test see this repo as the dashboard.
-    monkeypatch.setattr(worktrees, "_resolve_dashboard_repo_root", lambda: repo)
+    monkeypatch.setattr(worktrees, "_resolve_project_repo", lambda _name: repo)
 
     # Also reset the in-memory selected_id to a known default before each test.
-    worktrees._selected_id = None  # noqa: SLF001
+    worktrees._selected_id_by_project.clear()  # noqa: SLF001
 
     return {"repo": repo, "wt": wt}
 
@@ -93,7 +100,9 @@ def dashboard_repo(tmp_path, monkeypatch):
 def client():
     # create_app runs init_db() which is idempotent; we don't care about
     # the watch_paths/project_scans tables for the worktree routes.
-    return TestClient(create_app())
+    return TestClient(
+        create_app(), headers={"Authorization": f"Bearer {_API_TOKEN}"}
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -112,7 +121,7 @@ def _id_for(path: Path) -> str:
 
 
 def test_list_worktrees_returns_all(dashboard_repo, client):
-    r = client.get("/worktrees")
+    r = client.get(BASE)
     assert r.status_code == 200, r.text
     body = r.json()
     assert "worktrees" in body
@@ -133,7 +142,7 @@ def test_list_worktrees_returns_all(dashboard_repo, client):
 
 
 def test_list_worktree_object_shape(dashboard_repo, client):
-    r = client.get("/worktrees")
+    r = client.get(BASE)
     assert r.status_code == 200
     wt = r.json()["worktrees"][0]
     for key in (
@@ -150,7 +159,7 @@ def test_list_worktree_object_shape(dashboard_repo, client):
 
 
 def test_list_worktrees_marks_main_branch_as_protected(dashboard_repo, client):
-    r = client.get("/worktrees")
+    r = client.get(BASE)
     body = r.json()
     main_wt = next(
         wt for wt in body["worktrees"] if wt["path"] == str(dashboard_repo["repo"])
@@ -169,10 +178,10 @@ def test_list_worktrees_marks_hermes_branch_as_protected(tmp_path, monkeypatch, 
     # then back to main; recreate the scenario differently). Force the
     # checkout to hermes.
     _git("checkout", "hermes", cwd=repo)
-    monkeypatch.setattr(worktrees, "_resolve_dashboard_repo_root", lambda: repo)
-    worktrees._selected_id = None  # noqa: SLF001
+    monkeypatch.setattr(worktrees, "_resolve_project_repo", lambda _name: repo)
+    worktrees._selected_id_by_project.clear()  # noqa: SLF001
 
-    r = client.get("/worktrees")
+    r = client.get(BASE)
     wt = next(w for w in r.json()["worktrees"] if w["path"] == str(repo))
     assert wt["branch"] == "hermes"
     assert wt["is_protected"] is True
@@ -185,17 +194,17 @@ def test_list_worktrees_marks_hermes_branch_as_protected(tmp_path, monkeypatch, 
 
 def test_select_worktree_ok(dashboard_repo, client):
     wt_id = _id_for(dashboard_repo["wt"])
-    r = client.post(f"/worktrees/{wt_id}/select", json={})
+    r = client.post(f"{BASE}/{wt_id}/select", json={})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["selected_id"] == wt_id
     assert any(w["id"] == wt_id for w in body["worktrees"])
     # Module state persisted.
-    assert worktrees._selected_id == wt_id  # noqa: SLF001
+    assert worktrees._selected_id_by_project[PROJECT] == wt_id  # noqa: SLF001
 
 
 def test_select_worktree_unknown_id_returns_404(dashboard_repo, client):
-    r = client.post("/worktrees/wt_doesnotexist/select", json={})
+    r = client.post(f"{BASE}/wt_doesnotexist/select", json={})
     assert r.status_code == 404
     body = r.json()
     assert body["code"] == "WORKTREE_NOT_FOUND"
@@ -209,7 +218,7 @@ def test_select_worktree_dirty_returns_409(dashboard_repo, client):
     _git("add", "scratch.txt", cwd=wt_path)
 
     wt_id = _id_for(wt_path)
-    r = client.post(f"/worktrees/{wt_id}/select", json={})
+    r = client.post(f"{BASE}/{wt_id}/select", json={})
     assert r.status_code == 409
     body = r.json()
     assert body["code"] == "WORKTREE_DIRTY"
@@ -224,15 +233,15 @@ def test_list_worktrees_current_id_reflects_selection(dashboard_repo, client):
     wt_id = _id_for(dashboard_repo["wt"])
 
     # Sanity: before select, current is the dashboard worktree.
-    pre = client.get("/worktrees").json()
+    pre = client.get(BASE).json()
     assert pre["current_worktree_id"] == _id_for(dashboard_repo["repo"])
 
     # Select the side worktree.
-    r = client.post(f"/worktrees/{wt_id}/select", json={})
+    r = client.post(f"{BASE}/{wt_id}/select", json={})
     assert r.status_code == 200, r.text
 
     # Now GET /worktrees must report the selected id as current.
-    post = client.get("/worktrees").json()
+    post = client.get(BASE).json()
     assert post["current_worktree_id"] == wt_id, (
         f"GET /worktrees returned current_worktree_id={post['current_worktree_id']!r}; "
         f"expected the just-selected id {wt_id!r}"
@@ -256,14 +265,14 @@ def test_list_worktrees_stale_selected_id_falls_back_to_dashboard(
     ``is_current`` worktree — not return the stale id or 500.
     """
     # Hand-craft a stale selection (id that doesn't match any real worktree).
-    worktrees._selected_id = "wt_doesnotexist"  # noqa: SLF001
+    worktrees._selected_id_by_project[PROJECT] = "wt_doesnotexist"  # noqa: SLF001
 
-    r = client.get("/worktrees")
+    r = client.get(BASE)
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["current_worktree_id"] == _id_for(dashboard_repo["repo"])
     # The stale id should be cleared so subsequent calls don't loop.
-    assert worktrees._selected_id is None  # noqa: SLF001
+    assert worktrees._selected_id_by_project[PROJECT] is None  # noqa: SLF001
 
 
 # ---------------------------------------------------------------------------
@@ -286,7 +295,7 @@ def test_delete_worktree_ok(dashboard_repo, client):
     """Happy path: remove the side worktree (not current, not protected,
     not dirty, not locked)."""
     wt_id = _id_for(dashboard_repo["wt"])
-    r = _delete(client, f"/worktrees/{wt_id}", {"force": False})
+    r = _delete(client, f"{BASE}/{wt_id}", {"force": False})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["removed_id"] == wt_id
@@ -298,11 +307,11 @@ def test_delete_worktree_ok(dashboard_repo, client):
 
 def test_delete_current_worktree_rejected(dashboard_repo, client):
     wt_id = _id_for(dashboard_repo["repo"])
-    r = _delete(client, f"/worktrees/{wt_id}")
+    r = _delete(client, f"{BASE}/{wt_id}")
     assert r.status_code == 400
     body = r.json()
     assert body["code"] == "WORKTREE_IS_CURRENT"
-    assert "running the dashboard" in body["error"].lower()
+    assert "project's own worktree" in body["error"].lower()
 
 
 def test_delete_protected_branch_rejected(dashboard_repo, client):
@@ -313,7 +322,7 @@ def test_delete_protected_branch_rejected(dashboard_repo, client):
     _git("worktree", "add", str(hermes_wt), "hermes", cwd=dashboard_repo["repo"])
 
     wt_id = _id_for(hermes_wt)
-    r = _delete(client, f"/worktrees/{wt_id}")
+    r = _delete(client, f"{BASE}/{wt_id}")
     assert r.status_code == 400
     body = r.json()
     assert body["code"] == "WORKTREE_PROTECTED"
@@ -328,7 +337,7 @@ def test_delete_locked_worktree_rejected(dashboard_repo, client):
     _git("worktree", "lock", "--reason", "test fixture", str(wt), cwd=dashboard_repo["repo"])
     try:
         wt_id = _id_for(wt)
-        r = _delete(client, f"/worktrees/{wt_id}")
+        r = _delete(client, f"{BASE}/{wt_id}")
         assert r.status_code == 400
         body = r.json()
         assert body["code"] == "WORKTREE_LOCKED"
@@ -343,7 +352,7 @@ def test_delete_dirty_worktree_rejected_without_force(dashboard_repo, client):
     _git("add", "dirty.txt", cwd=wt_path)
 
     wt_id = _id_for(wt_path)
-    r = _delete(client, f"/worktrees/{wt_id}")
+    r = _delete(client, f"{BASE}/{wt_id}")
     assert r.status_code == 400
     body = r.json()
     assert body["code"] == "WORKTREE_DIRTY"
@@ -357,13 +366,13 @@ def test_delete_dirty_worktree_allowed_with_force(dashboard_repo, client):
     _git("add", "dirty.txt", cwd=wt_path)
 
     wt_id = _id_for(wt_path)
-    r = _delete(client, f"/worktrees/{wt_id}", {"force": True})
+    r = _delete(client, f"{BASE}/{wt_id}", {"force": True})
     assert r.status_code == 200, r.text
     assert not wt_path.exists()
 
 
 def test_delete_unknown_id_returns_404(dashboard_repo, client):
-    r = _delete(client, "/worktrees/wt_doesnotexist")
+    r = _delete(client, f"{BASE}/wt_doesnotexist")
     assert r.status_code == 404
     assert r.json()["code"] == "WORKTREE_NOT_FOUND"
 
@@ -380,7 +389,7 @@ def test_list_branches_returns_local_and_remote(dashboard_repo, client):
     remote, so we accept that the response can be local-only.
     The CRITICAL assertions: (1) local branches are listed, (2) the
     `current_branch` field is populated, (3) `is_current` is set."""
-    r = client.get("/branches")
+    r = client.get(f"{BASE}/branches")
     assert r.status_code == 200, r.text
     body = r.json()
     assert "branches" in body
@@ -417,10 +426,10 @@ def test_list_branches_with_fake_remote(tmp_path, monkeypatch, client):
     _git("push", "origin", "main", cwd=repo)
     _git("push", "origin", "hermes", cwd=repo)
 
-    monkeypatch.setattr(worktrees, "_resolve_dashboard_repo_root", lambda: repo)
-    worktrees._selected_id = None  # noqa: SLF001
+    monkeypatch.setattr(worktrees, "_resolve_project_repo", lambda _name: repo)
+    worktrees._selected_id_by_project.clear()  # noqa: SLF001
 
-    r = client.get("/branches")
+    r = client.get(f"{BASE}/branches")
     assert r.status_code == 200
     body = r.json()
     remote = [b for b in body["branches"] if b["is_remote"]]
@@ -452,7 +461,7 @@ def test_checkout_branch_ok(dashboard_repo, client):
     _git("checkout", "main", cwd=dashboard_repo["repo"])
 
     r = client.post(
-        "/branches/checkout", json={"branch": branch}
+        f"{BASE}/checkout", json={"branch": branch}
     )
     assert r.status_code == 200, r.text
     body = r.json()
@@ -493,11 +502,11 @@ def test_checkout_branch_remote_only_rejected(tmp_path, monkeypatch, client):
     _git("checkout", "main", cwd=repo)
     _git("branch", "-D", "remote-only-test", cwd=repo)
 
-    monkeypatch.setattr(worktrees, "_resolve_dashboard_repo_root", lambda: repo)
-    worktrees._selected_id = None  # noqa: SLF001
+    monkeypatch.setattr(worktrees, "_resolve_project_repo", lambda _name: repo)
+    worktrees._selected_id_by_project.clear()  # noqa: SLF001
 
     r = client.post(
-        "/branches/checkout", json={"branch": "remote-only-test"}
+        f"{BASE}/checkout", json={"branch": "remote-only-test"}
     )
     assert r.status_code == 400
     body = r.json()
@@ -510,7 +519,7 @@ def test_checkout_branch_dirty_rejected(dashboard_repo, client):
     _git("add", "uncommitted.txt", cwd=dashboard_repo["repo"])
 
     r = client.post(
-        "/branches/checkout", json={"branch": "agent/feat"}
+        f"{BASE}/checkout", json={"branch": "agent/feat"}
     )
     assert r.status_code == 400
     body = r.json()
@@ -524,11 +533,11 @@ def test_checkout_branch_detached_rejected(tmp_path, monkeypatch, client):
     # Detach HEAD.
     head_sha = _git("rev-parse", "HEAD", cwd=repo).stdout.strip()
     _git("checkout", head_sha, cwd=repo)
-    monkeypatch.setattr(worktrees, "_resolve_dashboard_repo_root", lambda: repo)
-    worktrees._selected_id = None  # noqa: SLF001
+    monkeypatch.setattr(worktrees, "_resolve_project_repo", lambda _name: repo)
+    worktrees._selected_id_by_project.clear()  # noqa: SLF001
 
     r = client.post(
-        "/branches/checkout", json={"branch": "agent/feat"}
+        f"{BASE}/checkout", json={"branch": "agent/feat"}
     )
     # The dashboard's worktree is detached — the contract says the backend
     # must reject with WORKTREE_DETACHED 400. Note we don't have agent/feat
@@ -541,7 +550,7 @@ def test_checkout_branch_detached_rejected(tmp_path, monkeypatch, client):
 
 def test_checkout_branch_unknown_returns_404(dashboard_repo, client):
     r = client.post(
-        "/branches/checkout", json={"branch": "does-not-exist-branch"}
+        f"{BASE}/checkout", json={"branch": "does-not-exist-branch"}
     )
     assert r.status_code == 404
     body = r.json()
@@ -557,9 +566,9 @@ def test_checkout_branch_unknown_returns_404(dashboard_repo, client):
 def test_error_shape_consistency(dashboard_repo, client):
     """All error responses from worktree routes use {error, code}."""
     cases = [
-        ("POST", "/worktrees/wt_missing/select", {}, 404, "POST"),
-        ("DELETE", "/worktrees/wt_missing", {}, 404, "DELETE"),
-        ("POST", "/branches/checkout", {"branch": "definitely-not-real"}, 404, "POST"),
+        ("POST", f"{BASE}/wt_missing/select", {}, 404, "POST"),
+        ("DELETE", f"{BASE}/wt_missing", {}, 404, "DELETE"),
+        ("POST", f"{BASE}/checkout", {"branch": "definitely-not-real"}, 404, "POST"),
     ]
     for method, path, body, expected_status, _op in cases:
         if method == "POST":

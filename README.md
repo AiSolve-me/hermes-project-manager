@@ -41,6 +41,14 @@ a `Projects` sidebar item — it speaks the same REST router.
   repository and the branch chip opens that branch on the remote; a **Chat**
   button on each card starts a new session whose working directory is that
   project's own folder.
+- **Labels.** A shared, editable label catalogue; label a project on its card and
+  filter the list by label.
+- **Hermes project name, icon and color.** On the Desktop surface each card shows
+  the name, icon and color of the Hermes project that owns the folder, and
+  **Color & icon** edits them. They are read from and written to Hermes' own
+  project list, so the app sidebar and this page always agree; a change made in
+  the sidebar appears here by itself. Picking a color or icon for a folder that is
+  not a Hermes project yet adds it as one.
 - **Working tree, per file.** Stage, unstage, view the diff, or discard — each
   on its own file, rather than staging the whole tree blind.
 - **Commit and push**, with an optional automatic push after the commit, plus
@@ -339,13 +347,17 @@ python3 -m pytest dashboard/test_git_*_endpoint.py dashboard/test_pull_stale_loc
 # desktop: renders the shipped plugin.js and drives its real handlers
 cd desktop && node plugin.single.mjs          # 14 checks
 cd desktop && node test_working_tree.mjs      # 12 scenarios
-cd desktop && node test_parity.mjs            # 33 scenarios
+cd desktop && node test_parity.mjs            # 41 scenarios
 cd desktop && python3 test_api_paths.py
 
 # syntax gates for the two hand-written bundles
 node --check dashboard/dist/index.js
 node --check desktop/plugin.js
 ```
+
+The desktop harnesses take React, jsdom and esbuild from a Hermes checkout with
+its Node dependencies installed: set `HERMES_NODE_MODULES` to its `node_modules`,
+and `HERMES_DESKTOP_SRC` to its `apps/desktop/src` for `plugin.single.mjs`.
 
 The desktop harnesses load `plugin.js` itself through a `data:` URL with the
 SDK mapped to a stub — the same seam the runtime loader uses — so an invented

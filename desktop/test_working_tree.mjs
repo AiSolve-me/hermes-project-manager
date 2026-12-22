@@ -110,6 +110,24 @@ export const Badge = props => {
   return createElement('span', rest)
 }
 
+export const PROFILE_SWATCHES = ['hsl(0 68% 58%)', 'hsl(180 68% 58%)']
+
+export const ColorSwatches = ({ swatches, value, onChange, clearLabel }) =>
+  createElement(
+    'div',
+    null,
+    swatches.map(swatch =>
+      createElement('button', {
+        key: swatch,
+        type: 'button',
+        'aria-label': swatch,
+        'data-active': swatch === value ? 'true' : 'false',
+        onClick: () => onChange(swatch)
+      })
+    ),
+    createElement('button', { type: 'button', onClick: () => onChange(null) }, clearLabel)
+  )
+
 export const Codicon = props => {
   const { name, size, spinning, ...rest } = props
 
@@ -166,6 +184,7 @@ export const host = {
     const log = (G.hostCalls = G.hostCalls || [])
     log.push({ method: method, params: params })
     if (method === 'session.create') return { stored_session_id: 'stored-test' }
+    if (method === 'projects.list') return { projects: [] }
     return {}
   },
   openSession: async id => {
@@ -372,6 +391,10 @@ const PM_QUERY_ROOT = ['pm']
 // ── the checks ──────────────────────────────────────────────────────────────
 const results = []
 
+// The page loads its label catalogue on mount; the per-file scenarios only
+// care about the calls a click causes.
+const opCalls = () => restLog.filter(call => !(call.method === 'GET' && call.path === '/labels'))
+
 async function scenario(name, fn) {
   calls.length = 0
   restLog = []
@@ -421,7 +444,7 @@ await scenario('Discard on a TRACKED file requests NOTHING before the confirm', 
 
   await click(discard)
 
-  assert.equal(restLog.length, 0, `the REST door was called before the confirm: ${JSON.stringify(restLog)}`)
+  assert.deepEqual(opCalls(), [], 'the REST door was called before the confirm')
   assert.equal(calls.length, 0, 'query cache was invalidated before the confirm')
   assert.equal(confirmCalls, 0, 'fell back to window.confirm instead of the SDK dialog')
   assert.ok(container.querySelector('[data-testid="confirm"]'), 'confirm dialog did not open')
@@ -448,7 +471,7 @@ await scenario('Discard on an UNTRACKED file warns about DELETION', async () => 
 
   await click(byLabel('Discard changes in plugins/project-manager/desktop/test_working_tree.mjs'))
 
-  assert.equal(restLog.length, 0, 'the REST door was called before the confirm')
+  assert.deepEqual(opCalls(), [], 'the REST door was called before the confirm')
   const copy = container.querySelector('[data-testid="confirm-description"]').textContent
   // A file in no commit cannot be restored from one, so the copy must say so
   // AND must not promise a HEAD restore — that would be the opposite of what
@@ -467,7 +490,7 @@ await scenario('cancelling the confirm sends nothing', async () => {
   await click(byLabel('Discard changes in README.md'))
   await click(container.querySelector('[data-testid="confirm-cancel"]'))
 
-  assert.equal(restLog.length, 0, 'cancel still hit the network')
+  assert.deepEqual(opCalls(), [], 'cancel still hit the network')
   assert.ok(!container.querySelector('[data-testid="confirm"]'), 'dialog stayed open after cancel')
 })
 

@@ -16,7 +16,7 @@ from plugin_api import list_project_branches
 from models import BranchItem
 
 
-async def test():
+async def main():
     # Test existing project
     result = await list_project_branches("aisolve.me")
     print(f"[TEST] aisolve.me branches: {len(result)}")
@@ -39,4 +39,4 @@ async def test():
     print("[TEST] All passed")
 
 
-asyncio.run(test())
+asyncio.run(main())
