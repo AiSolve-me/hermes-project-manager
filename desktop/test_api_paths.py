@@ -49,12 +49,13 @@ def _plugin_source() -> str:
 
 
 def route_paths() -> set[str]:
-    """Every '/projects...' route the router serves, in FastAPI path form."""
-    return {
-        r.path
-        for r in plugin_api.router.routes
-        if getattr(r, "path", "").startswith("/projects")
-    }
+    """Every route the router serves, in FastAPI path form."""
+    return {r.path for r in plugin_api.router.routes if getattr(r, "path", "")}
+
+
+def _shape(path: str) -> str:
+    """A route path with its parameter names dropped, e.g. ``/labels/{}``."""
+    return re.sub(r"\{[^{}]*\}", "{}", path)
 
 
 def _first_arg(expr: str) -> str:
@@ -98,13 +99,16 @@ def _route_form(raw: str) -> str:
     """
     if re.fullmatch(r"proj\([^)]*\)", raw):
         return "/projects/{name}"
+    if re.fullmatch(r"wtPath\([^)]*\)", raw):
+        return "/projects/{name}/worktrees"
 
-    if raw.startswith("`") and raw.endswith("`"):
-        raw = raw[1:-1]
-    elif raw[:1] in "'\"":
-        raw = raw[1:-1]
+    # The leading literal is the path; anything concatenated after it is query.
+    literal = re.match(r"`([^`]*)`|'([^']*)'|\"([^\"]*)\"", raw)
+    assert literal, f"cannot read the path of a door() call: {raw!r}"
+    raw = next(group for group in literal.groups() if group is not None)
 
     path = raw.split("?")[0].replace("${proj(name)}", "/projects/{name}")
+    path = path.replace("${wtPath(name)}", "/projects/{name}/worktrees")
     path = re.sub(r"\$\{[^{}]*\}", "{param}", path)
 
     return path if path.startswith("/") else f"/{path}"
@@ -115,15 +119,9 @@ def called_paths() -> set[str]:
     src = _plugin_source()
     args = _door_args(src)
 
-    # A regex that silently stops matching would leave this empty and make the
-    # route assertion vacuously true — so the count is pinned to what is there.
-    # Six live doors. It was 13 before the dead ones were deleted (fetchProject,
-    # fetchBranches, fetchCommits, gitPull, gitPush, gitCommit, gitStash — none
-    # of them called); a seventh would mean a new REST call to declare here.
-    assert len(args) == 6, (
-        f"expected 6 door() calls in plugin.js, found {len(args)} — the "
-        f"extraction drifted or a REST door was added without a route check: {args}"
-    )
+    # A regex that silently stops matching would make the route assertion
+    # vacuously true. Every call found is checked, so a new one needs no edit here.
+    assert len(args) >= 20, f"only {len(args)} door() calls found in plugin.js: {args}"
 
     paths = set()
     for raw in args:
@@ -143,8 +141,8 @@ def test_every_called_path_is_a_real_route() -> None:
     literals, and the one `${action}` hole fileOp fills for all three ops —
     rather than restated here, so a typo in the plugin cannot pass.
     """
-    routes = route_paths()
-    missing = sorted(p for p in called_paths() if p not in routes)
+    routes = {_shape(route) for route in route_paths()}
+    missing = sorted(p for p in called_paths() if _shape(p) not in routes)
     assert not missing, f"plugin.js calls routes the router does not serve: {missing}"
 
 

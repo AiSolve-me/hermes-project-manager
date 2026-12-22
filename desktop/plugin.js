@@ -20,6 +20,8 @@ import {
   Button,
   ConfirmDialog,
   Codicon,
+  ColorSwatches,
+  PROFILE_SWATCHES,
   ROUTES_AREA,
   SIDEBAR_NAV_AREA,
   cn,
@@ -79,6 +81,11 @@ const PM_CSS = `
 .pm-btn:hover:not(:disabled){background:color-mix(in srgb,currentColor 8%,transparent)}
 .pm-btn:disabled{opacity:.45;cursor:not-allowed}
 .pm-btn[data-primary="true"]{border-color:var(--ui-stroke-focus)}
+.pm-look{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:flex-start}
+.pm-icons{display:grid;grid-template-columns:repeat(auto-fill,28px);gap:4px;flex:1 1 220px;max-width:320px}
+.pm-icon{display:grid;place-items:center;width:28px;height:28px;border-radius:6px;border:1px solid transparent;background:transparent;color:inherit;cursor:pointer}
+.pm-icon:hover:not(:disabled){background:color-mix(in srgb,currentColor 8%,transparent)}
+.pm-icon[aria-pressed="true"]{border-color:var(--ui-stroke-focus)}
 .pm-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .pm-toolbar>.pm-search{flex:1 1 220px;min-width:0}
 `
@@ -1393,6 +1400,125 @@ const PAGE_SIZE = 21
 // switching labels never paints the previous filter's rows.
 const projectsKey = (query, page, label = '') => [...PM_QUERY_ROOT, 'projects', query, label, page]
 
+// ── Hermes' own projects: the name, icon and colour the app sidebar shows ──
+// Read and written through the gateway's projects.* RPC, never copied into the
+// plugin's database, so the two lists cannot drift apart.
+const NATIVE_PROJECTS_KEY = [...PM_QUERY_ROOT, 'native-projects']
+const DEFAULT_PROJECT_ICON = 'folder-library'
+
+// Same set as the app's own picker (project-appearance.tsx); the SDK does not export it.
+const PROJECT_ICONS = [
+  'folder-library', 'repo', 'rocket', 'beaker', 'flame', 'star-full', 'heart',
+  'zap', 'target', 'lightbulb', 'tools', 'device-desktop', 'device-mobile',
+  'terminal', 'dashboard', 'globe', 'broadcast', 'cloud', 'database', 'package',
+  'book', 'organization', 'bug', 'shield', 'key', 'gift', 'telescope', 'home'
+]
+
+const trimPath = path => String(path ?? '').replace(/\/+$/, '')
+
+const fetchNativeProjects = async () => {
+  if (typeof host?.request !== 'function') return []
+  const res = await host.request('projects.list', {})
+  return res?.projects ?? []
+}
+
+/** Folder -> Hermes project. Live beats archived, a primary folder beats an extra one. */
+function indexNativeProjects(list) {
+  const byPath = new Map()
+  if (!Array.isArray(list)) return byPath
+  const ordered = [...list].sort((a, b) => Number(!!a.archived) - Number(!!b.archived))
+  const add = (path, native) => {
+    const key = trimPath(path)
+    if (key && !byPath.has(key)) byPath.set(key, native)
+  }
+  for (const native of ordered) add(native.primary_path, native)
+  for (const native of ordered) for (const folder of native.folders ?? []) add(folder.path, native)
+  return byPath
+}
+
+/** Patch the Hermes project, or create it on the first pick. The RPC reads '' as "clear". */
+async function saveAppearance(project, native, patch) {
+  const fields = Object.fromEntries(Object.entries(patch).map(([key, value]) => [key, value ?? '']))
+  if (native) return host.request('projects.update', { id: native.id, ...fields })
+  if (!Object.values(fields).some(Boolean)) return null
+  return host.request('projects.create', { name: project.name, folders: [project.path], ...fields })
+}
+
+/** The colour + icon picker that opens under a card. A pick saves at once, as in the sidebar. */
+function AppearanceEditor({ project, native, onSaved, onClose }) {
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState(null)
+
+  const pick = async patch => {
+    if (saving) return
+    setSaving(true)
+    setError(null)
+    try {
+      await saveAppearance(project, native, patch)
+    } catch (err) {
+      setError(errorText(err))
+    }
+    // Refetch after a failure too: the usual cause is a project created elsewhere meanwhile.
+    try {
+      await onSaved?.()
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return createElement(
+    'div',
+    {
+      className: 'border-t border-[var(--ui-stroke-secondary)] px-3 py-2',
+      'data-appearance-editor': project.name,
+      'aria-busy': saving
+    },
+    createElement(
+      'div',
+      { className: 'mb-2 text-xs text-muted-foreground' },
+      native ? `Saved to the Hermes project “${native.name}”` : 'The first pick adds this folder to the Hermes projects'
+    ),
+    createElement(
+      'div',
+      { className: 'pm-look', style: { opacity: saving ? 0.6 : 1 } },
+      createElement(
+        'div',
+        { style: { width: 170 } },
+        createElement(ColorSwatches, {
+          swatches: PROFILE_SWATCHES,
+          value: native?.color ?? null,
+          onChange: color => pick({ color }),
+          clearLabel: 'No color'
+        })
+      ),
+      createElement(
+        'div',
+        { className: 'pm-icons', role: 'group', 'aria-label': `Icon of ${project.name}` },
+        PROJECT_ICONS.map(name => {
+          const active = native?.icon === name
+          return createElement(
+            'button',
+            {
+              key: name,
+              type: 'button',
+              className: 'pm-icon',
+              title: active ? `${name} (click again to clear)` : name,
+              'aria-label': `Icon ${name}`,
+              'aria-pressed': active,
+              disabled: saving,
+              style: active && native?.color ? { color: native.color } : undefined,
+              onClick: () => pick({ icon: active ? null : name })
+            },
+            createElement(Codicon, { name, size: '1em' })
+          )
+        })
+      )
+    ),
+    error ? createElement('div', { role: 'alert', className: 'mt-1 text-xs text-destructive' }, error) : null,
+    createElement('button', { type: 'button', className: 'pm-btn', style: { marginTop: 8 }, onClick: onClose }, 'Close')
+  )
+}
+
 /** Debounce the search box so a keystroke storm is one request, not twelve. */
 function useDebounced(value, delay = 300) {
   const [settled, setSettled] = useState(value)
@@ -1987,7 +2113,11 @@ function ProjectCard({
   // card only owns which of its entries are checked and whether it is open.
   labelCatalog,
   labels,
-  onLabelsSaved
+  onLabelsSaved,
+  // The Hermes project of this folder, or null when there is none yet.
+  native,
+  nativeReady,
+  onAppearanceSaved
 }) {
   const branch = project.current_branch || 'DETACHED'
   const age = project.last_commit_date ? relativeAge(project.last_commit_date) : null
@@ -1998,6 +2128,12 @@ function ProjectCard({
   // rather than a button that always fails.
   const canOpenSession =
     typeof host?.request === 'function' && typeof host?.openSession === 'function' && !!project.path
+
+  const [lookOpen, setLookOpen] = useState(false)
+  const canStyle = nativeReady && typeof host?.request === 'function' && !!project.path
+  // A CLI or an agent can store any text as the icon, e.g. an emoji.
+  const nativeIcon = /^[a-z0-9-]+$/.test(native?.icon ?? '') ? native.icon : DEFAULT_PROJECT_ICON
+  const nativeName = native && native.name.toLowerCase() !== project.name.toLowerCase() ? native.name : null
 
   // The label checklist is per-card UI state: opening one card's editor must
   // never leak checked boxes into another card. The draft starts from the
@@ -2088,6 +2224,17 @@ function ProjectCard({
         'div',
         { className: 'pm-row' },
         createElement('span', { className: 'pm-dot', 'data-state': state, title: state, 'aria-hidden': 'true' }),
+        native
+          ? createElement(
+              'span',
+              {
+                'data-native-icon': nativeIcon,
+                title: `Hermes project: ${native.name}`,
+                style: { display: 'inline-flex', color: native.color || undefined }
+              },
+              createElement(Codicon, { name: nativeIcon, size: '1em' })
+            )
+          : null,
         createElement(
           'span',
           {
@@ -2107,6 +2254,9 @@ function ProjectCard({
           },
           project.name
         ),
+        nativeName
+          ? createElement('span', { className: 'pm-meta', 'data-native-name': project.name, title: 'Name in the Hermes sidebar' }, nativeName)
+          : null,
         createElement(
           'span',
           {
@@ -2172,6 +2322,13 @@ function ProjectCard({
       // The project's labels are editable in place: the checklist lives inside the
       // card so the save cannot lose the context the user is looking at.
       action('Labels', 'Edit the labels of this project', false, openLabels, 'tag'),
+      action(
+        'Color & icon',
+        canStyle ? 'Set the color and icon shown here and in the Hermes sidebar' : 'The Hermes project list is not available',
+        !canStyle,
+        () => setLookOpen(open => !open),
+        'symbol-color'
+      ),
       // A fresh session in the project's own folder. The web dashboard's
       // "open in workspace" is the same idea; the desktop can do it
       // directly, because the gateway takes the folder on session.create.
@@ -2193,9 +2350,18 @@ function ProjectCard({
     {
       className: 'pm-card w-full',
       'data-selected': selected ? 'true' : 'false',
-      'data-card': project.name
+      'data-card': project.name,
+      style: native?.color ? { borderLeft: `3px solid ${native.color}` } : undefined
     },
     head,
+    lookOpen
+      ? createElement(AppearanceEditor, {
+          project,
+          native,
+          onSaved: onAppearanceSaved,
+          onClose: () => setLookOpen(false)
+        })
+      : null,
     // The inline checklist replaces nothing else — it opens under the card
     // head and stays there until Save or Cancel, so the project's position
     // in the list does not move while the user edits.
@@ -2412,6 +2578,20 @@ function ProjectsPage() {
     queryFn: () => fetchProjects(page, PAGE_SIZE, query, labelFilter),
     refetchInterval: 30_000
   })
+
+  const { data: nativeList } = useQuery({
+    queryKey: NATIVE_PROJECTS_KEY,
+    queryFn: fetchNativeProjects,
+    refetchInterval: 60_000
+  })
+  const nativeByPath = indexNativeProjects(nativeList)
+  const refreshNative = () => client.invalidateQueries({ queryKey: NATIVE_PROJECTS_KEY })
+
+  // The gateway announces every projects.db write, so a sidebar edit shows up here by itself.
+  useEffect(
+    () => host?.onEvent?.('projects.changed', () => void client.invalidateQueries({ queryKey: NATIVE_PROJECTS_KEY })),
+    [client]
+  )
 
   // The detail panel is inlined in this module, so there is nothing to
   // fetch; the load stays async so the panel still arrives after the
@@ -2848,7 +3028,10 @@ function ProjectsPage() {
               onOpenBranch,
               labelCatalog,
               labels: project.labels ?? [],
-              onLabelsSaved
+              onLabelsSaved,
+              native: nativeByPath.get(trimPath(project.path)) ?? null,
+              nativeReady: Array.isArray(nativeList),
+              onAppearanceSaved: refreshNative
             })
           )
         )

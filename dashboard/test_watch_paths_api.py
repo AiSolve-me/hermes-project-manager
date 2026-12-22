@@ -18,12 +18,28 @@ kanban task:
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+import tempfile
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.dirname(_HERE))  # for `project_manager_server`
 os.chdir(_HERE)
+
+# A throwaway database and scan root, set BEFORE `db` is imported: this suite
+# adds, scans and deletes watch paths, which must never reach the real ones.
+_TMP = tempfile.mkdtemp(prefix="pm-watch-paths-")
+os.environ["PROJECT_MANAGER_DB"] = os.path.join(_TMP, "test.db")
+SCAN_ROOT = os.path.join(_TMP, "repos")
+_REPO = os.path.join(SCAN_ROOT, "sample")
+os.makedirs(_REPO)
+for _args in (
+    ["init", "--initial-branch=main"],
+    ["-c", "user.name=Test", "-c", "user.email=test@test.com",
+     "commit", "--allow-empty", "-m", "init"],
+):
+    subprocess.run(["git", "-C", _REPO, *_args], check=True, capture_output=True)
 
 # Drop stale modules so we load OUR versions, not someone else's.
 for mod_name in ("db", "models", "git_scanner", "cache", "plugin_api"):
@@ -31,7 +47,7 @@ for mod_name in ("db", "models", "git_scanner", "cache", "plugin_api"):
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from project_manager_server import create_app  # noqa: E402
+from project_manager_server import _API_TOKEN, create_app  # noqa: E402
 from db import init_db, list_watch_paths  # noqa: E402
 
 init_db()
@@ -42,7 +58,7 @@ print(f"[setup] pre-existing watch_path ids: {sorted(PRE_EXISTING_IDS)}")
 created_ids: list[int] = []
 
 app = create_app()
-client = TestClient(app)
+client = TestClient(app, headers={"Authorization": f"Bearer {_API_TOKEN}"})
 
 failures: list[str] = []
 
@@ -82,7 +98,7 @@ def main() -> int:  # noqa: PLR0915
 
     r = client.post(
         "/watch-paths",
-        json={"path": "/home/github/projects", "type": "bogus"},
+        json={"path": SCAN_ROOT, "type": "bogus"},
     )
     check(
         "POST /watch-paths bad type -> 400",
@@ -93,7 +109,7 @@ def main() -> int:  # noqa: PLR0915
     r = client.post(
         "/watch-paths",
         json={
-            "path": "/home/github/projects",
+            "path": SCAN_ROOT,
             "type": "scan_root",
             "label": "smoke-test",
         },
@@ -109,7 +125,7 @@ def main() -> int:  # noqa: PLR0915
         created_ids.append(new_id)
     check(
         "POST /watch-paths returns WatchPathItem with id+path",
-        isinstance(new_id, int) and body.get("path") == "/home/github/projects",
+        isinstance(new_id, int) and body.get("path") == SCAN_ROOT,
         f"body={body}",
     )
     check(
@@ -125,7 +141,7 @@ def main() -> int:  # noqa: PLR0915
 
     r = client.post(
         "/watch-paths",
-        json={"path": "/home/github/projects", "type": "scan_root"},
+        json={"path": SCAN_ROOT, "type": "scan_root"},
     )
     check(
         "POST /watch-paths duplicate -> 409",

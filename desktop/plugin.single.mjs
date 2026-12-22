@@ -29,7 +29,7 @@ import { join } from 'node:path'
 
 const HERE = new URL('.', import.meta.url).pathname
 const NM = process.env.HERMES_NODE_MODULES || '/usr/local/lib/hermes-agent/node_modules'
-const DESKTOP_SRC = '/usr/local/lib/hermes-agent/apps/desktop/src'
+const DESKTOP_SRC = process.env.HERMES_DESKTOP_SRC || '/usr/local/lib/hermes-agent/apps/desktop/src'
 const LOADER_TS = join(DESKTOP_SRC, 'contrib/runtime-loader.ts')
 const RUNTIME_TS = join(DESKTOP_SRC, 'sdk/runtime.ts')
 const PLUGIN_JS = join(HERE, 'plugin.js')
@@ -84,7 +84,7 @@ function allowedSpecifiers() {
 // the real one hands out live blob URLs, this one the same KEYS with inert
 // values, which is all the check reads.
 async function loadLoaderCheck(allowed) {
-  const esbuild = await import('file:///usr/local/lib/hermes-agent/node_modules/esbuild/lib/main.js')
+  const esbuild = await import(`file://${NM}/esbuild/lib/main.js`)
   const src = readFileSync(LOADER_TS, 'utf8')
   const start = src.indexOf('const importSpecifierRe = () =>')
   const end = src.indexOf('export function unloadRuntimePlugin')
@@ -139,6 +139,24 @@ export const Button = props => {
   return createElement('button', { type: 'button', ...rest })
 }
 
+export const PROFILE_SWATCHES = ['hsl(0 68% 58%)', 'hsl(180 68% 58%)']
+
+export const ColorSwatches = ({ swatches, value, onChange, clearLabel }) =>
+  createElement(
+    'div',
+    null,
+    swatches.map(swatch =>
+      createElement('button', {
+        key: swatch,
+        type: 'button',
+        'aria-label': swatch,
+        'data-active': swatch === value ? 'true' : 'false',
+        onClick: () => onChange(swatch)
+      })
+    ),
+    createElement('button', { type: 'button', onClick: () => onChange(null) }, clearLabel)
+  )
+
 export const Codicon = props => {
   const { name, size, spinning, style, ...rest } = props
 
@@ -191,6 +209,7 @@ export const host = {
     const log = (G.hostCalls = G.hostCalls || [])
     log.push({ method: method, params: params })
     if (method === 'session.create') return { stored_session_id: 'stored-test' }
+    if (method === 'projects.list') return { projects: [] }
     return {}
   },
   openSession: async id => {
@@ -421,7 +440,7 @@ check('the page queried the projects endpoint through the REST door', () => {
   const list = globalThis.__SDK__.queries.find(q => Array.isArray(q.queryKey) && q.queryKey[1] === 'projects')
 
   assert.ok(list, 'the page never issued its projects query')
-  assert.deepEqual(list.queryKey, ['pm', 'projects', '', 1])
+  assert.deepEqual(list.queryKey, ['pm', 'projects', '', '', 1])
   assert.equal(list.queryFn instanceof Function, true)
 })
 
